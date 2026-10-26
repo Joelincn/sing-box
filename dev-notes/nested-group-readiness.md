@@ -159,3 +159,20 @@ selector 成员保持现状（selector 自身不拨测，key 全靠别人补）�
 - 补丁文件内容级全同，仅中断 API 名沿用 alpha.4（`IsResourceDownload`），
   重放零冲突；`constant/proxy.go`、`include/registry.go` 与上游 tailcat
   钩子位不同行，mieru 钩子干净合入。
+
+## 十、alpha.13 基线升级
+
+- 新基线：`upstream/reF1nd-testing@17397d022`（即 `v1.15.0-alpha.13-reF1nd`
+  tag 本体；上游再次重写历史，旧基线 `78ea0ce92` 已不在上游线上，
+  旧 mustang 备份 tag `mustang-pre-alpha13`）。
+- 补丁 transplant：mieru / DNS round_robin 零冲突自动合并；LB 仅一处冲突
+  （上游在 `NewLoadBalance` 新增 `duplicate tag` 校验，与自有
+  `interrupt_excluder` 初始化同位置，双保留解决，另删一处残留多余 `}`）。
+- mieru 升到 `v3.39.0`（经代理确认最新正式版）；Go 工具链升到 1.26.10
+  （SFA `reF1nd-testing` 的 `version.properties` 已先行：1.15.0-alpha.13、
+  GO 1.26.10；本地 `~/go-1.26.10`，`build-local.sh`/`AGENTS.md` 同步）。
+- SFA：`reF1nd-testing` 为 1.15.0-alpha.13，发布仓 workflow 已对齐
+  （`shell_ref=reF1nd-testing`），仅需把 `GO_VERSION` 从 1.26.8 升到 1.26.10。
+- 基线自带问题（与补丁无关）：`experimental/boxdd` 在 Go 1.26.x 下链接
+  失败，属上游预置不兼容；发布只编 `./cmd/sing-box`。
+- 嵌套补丁保持退役；`mustang-1.14.0` 未动。
