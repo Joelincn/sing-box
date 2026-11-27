@@ -159,3 +159,21 @@ selector 成员保持现状（selector 自身不拨测，key 全靠别人补）�
 - 补丁文件内容级全同，仅中断 API 名沿用 alpha.4（`IsResourceDownload`），
   重放零冲突；`constant/proxy.go`、`include/registry.go` 与上游 tailcat
   钩子位不同行，mieru 钩子干净合入。
+
+## 十一、alpha.14 基线升级
+
+- 新基线：`upstream/reF1nd-testing@cd36ee30e`（即 `v1.15.0-alpha.14-reF1nd`
+  tag 本体；上游再次重写历史，旧基线 `17397d022` 已不在上游线上，
+  旧 mustang 备份 tag `mustang-pre-alpha14`）。
+- 补丁 transplant：mieru / DNS round_robin 零冲突自动合并；LB **两处**
+  冲突，均在 `NewLoadBalance.Start` 与健康检查函数交界处——
+  (1) 上游新增 `Compatible` 兜底出站 + `collectProviderOutbounds` 改签名，
+  我们的 `NewLoadBalanceGroup` 长参数调用重定位到新签名；
+  (2) 上游把 `metadataNetwork` 独立成函数，恰好落在自有健康代码块头部，
+  双保留（上游函数不动，自有代码整体接在其后），另删一处残留 `>>>>>>>`。
+- mieru 升到 `v3.40.0`（经代理确认最新正式版）；Go 工具链升到 1.26.11
+ （`go.mod` 要求 `go 1.25.5`，本地仍用最新 1.26.x；SFA 壳已用 go1.27.4，
+  激进步伐不跟）。
+- 基线自带问题（与补丁无关）：`experimental/boxdd` 在 Go 1.26.x 下链接
+  失败，属上游预置不兼容；发布只编 `./cmd/sing-box`。
+- 嵌套补丁保持退役；`mustang-1.14.0` 未动。
