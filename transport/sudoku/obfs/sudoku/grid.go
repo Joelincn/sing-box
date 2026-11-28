@@ -1,9 +1,9 @@
 package sudoku
 
-// Grid represents a 4x4 Sudoku grid.
+// Grid represents a 4x4 sudoku grid
 type Grid [16]uint8
 
-// GenerateAllGrids generates all valid 4x4 Sudoku grids.
+// GenerateAllGrids generates all valid 4x4 Sudoku grids
 func GenerateAllGrids() []Grid {
 	var grids []Grid
 	var g Grid
@@ -44,4 +44,3 @@ func GenerateAllGrids() []Grid {
 	backtrack(0)
 	return grids
 }
-
