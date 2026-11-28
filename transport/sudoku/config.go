@@ -28,13 +28,6 @@ type ProtocolConfig struct {
 	// When Tables is set, Table may be nil.
 	Tables []*sudoku.Table
 
-	// TableDownlink is the optional separate table for the downlink direction
-	// (server-to-client) in directional ASCII modes ("up_ascii_down_entropy",
-	// "up_entropy_down_ascii"). When set, the uplink uses Table (or the picked
-	// entry from Tables) while the downlink decodes/encodes with TableDownlink.
-	// Nil means uplink and downlink share the same table.
-	TableDownlink *sudoku.Table
-
 	// Padding insertion ratio (0-100). Must satisfy PaddingMax >= PaddingMin.
 	PaddingMin int
 	PaddingMax int
