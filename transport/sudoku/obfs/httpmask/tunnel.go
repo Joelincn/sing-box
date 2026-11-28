@@ -29,6 +29,7 @@ const (
 	TunnelModeStream TunnelMode = "stream"
 	TunnelModePoll   TunnelMode = "poll"
 	TunnelModeAuto   TunnelMode = "auto"
+	TunnelModeWS     TunnelMode = "ws"
 )
 
 func normalizeTunnelMode(mode string) TunnelMode {
@@ -41,6 +42,8 @@ func normalizeTunnelMode(mode string) TunnelMode {
 		return TunnelModePoll
 	case string(TunnelModeAuto):
 		return TunnelModeAuto
+	case string(TunnelModeWS):
+		return TunnelModeWS
 	default:
 		// Be conservative: unknown => legacy
 		return TunnelModeLegacy
@@ -59,15 +62,60 @@ type TunnelDialOptions struct {
 	Mode         string
 	TLSEnabled   bool   // when true, use HTTPS; otherwise, use HTTP (no port-based inference)
 	HostOverride string // optional Host header / SNI host (without scheme); accepts "example.com" or "example.com:443"
+	// PathRoot optionally prefixes all HTTP mask API paths with a first-level segment.
+	// Example: "aabbcc" => "/aabbcc/session", "/aabbcc/api/v1/upload", ...
+	PathRoot string
+	// Multiplex controls HTTP transport reuse: "auto" shares the underlying
+	// transport across tunnels (no session mux); "on" is reserved for session
+	// mux. Empty/off disables reuse. Matches upstream Sudoku semantics.
+	Multiplex string
 	// DialContext overrides how the HTTP tunnel dials raw TCP/TLS connections.
 	// It must not be nil; passing nil is a programming error.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// normalizePathRoot normalizes the configured path root into "/<segment>" form.
+// Only a single path segment of [A-Za-z0-9_-] is allowed; invalid inputs are
+// treated as empty (disabled). Matches upstream Sudoku behavior.
+func normalizePathRoot(root string) string {
+	root = strings.TrimSpace(root)
+	root = strings.Trim(root, "/")
+	if root == "" {
+		return ""
+	}
+	for i := 0; i < len(root); i++ {
+		c := root[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+		case c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9':
+		case c == '_' || c == '-':
+		default:
+			return ""
+		}
+	}
+	return "/" + root
+}
+
+func joinPathRoot(root, path string) string {
+	root = normalizePathRoot(root)
+	if root == "" {
+		return path
+	}
+	if path == "" {
+		return root
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return root + path
 }
 
 // DialTunnel establishes a bidirectional stream over HTTP:
 //   - stream: a single streaming POST (request body uplink, response body downlink)
 //   - poll: authorize + push/pull polling tunnel (base64 framed)
 //   - auto: try stream then fall back to poll
+//   - ws: WebSocket tunnel (CDN/reverse-proxy friendly)
 //
 // The returned net.Conn carries the raw Sudoku stream (no HTTP headers).
 func DialTunnel(ctx context.Context, serverAddress string, opts TunnelDialOptions) (net.Conn, error) {
@@ -81,6 +129,8 @@ func DialTunnel(ctx context.Context, serverAddress string, opts TunnelDialOption
 		return dialStreamFn(ctx, serverAddress, opts)
 	case TunnelModePoll:
 		return dialPollFn(ctx, serverAddress, opts)
+	case TunnelModeWS:
+		return dialWS(ctx, serverAddress, opts)
 	case TunnelModeAuto:
 		// "stream" can hang on some CDNs that buffer uploads until request body completes.
 		// Keep it on a short leash so we can fall back to poll within the caller's deadline.
@@ -199,6 +249,29 @@ type httpClientTarget struct {
 	headerHost string
 }
 
+type httpTransportCacheKey struct {
+	serverAddress string
+	tlsEnabled    bool
+	hostOverride  string
+}
+
+var httpTransportCache = struct {
+	sync.Mutex
+	m map[httpTransportCacheKey]*http.Transport
+}{m: make(map[httpTransportCacheKey]*http.Transport)}
+
+// multiplexTransportReuse reports whether HTTP transports may be shared across
+// tunnels. "auto" enables transport reuse (no session mux); "on" is handled
+// by the session mux layer. Matches upstream Sudoku semantics.
+func multiplexTransportReuse(multiplex string) bool {
+	switch strings.ToLower(strings.TrimSpace(multiplex)) {
+	case "auto", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func newHTTPClient(serverAddress string, opts TunnelDialOptions, maxIdleConns int) (*http.Client, httpClientTarget, error) {
 	if opts.DialContext == nil {
 		panic("httpmask: DialContext is nil")
@@ -209,6 +282,28 @@ func newHTTPClient(serverAddress string, opts TunnelDialOptions, maxIdleConns in
 		return nil, httpClientTarget{}, err
 	}
 
+	var transport *http.Transport
+	if multiplexTransportReuse(opts.Multiplex) {
+		key := httpTransportCacheKey{serverAddress: serverAddress, tlsEnabled: opts.TLSEnabled, hostOverride: opts.HostOverride}
+		httpTransportCache.Lock()
+		transport = httpTransportCache.m[key]
+		if transport == nil {
+			transport = newHTTPTransport(scheme, serverName, maxIdleConns, dialAddr, opts.DialContext)
+			httpTransportCache.m[key] = transport
+		}
+		httpTransportCache.Unlock()
+	} else {
+		transport = newHTTPTransport(scheme, serverName, maxIdleConns, dialAddr, opts.DialContext)
+	}
+
+	return &http.Client{Transport: transport}, httpClientTarget{
+		scheme:     scheme,
+		urlHost:    urlHost,
+		headerHost: canonicalHeaderHost(urlHost, scheme),
+	}, nil
+}
+
+func newHTTPTransport(scheme, serverName string, maxIdleConns int, dialAddr string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Transport {
 	transport := &http.Transport{
 		ForceAttemptHTTP2:     true,
 		DisableCompression:    true,
@@ -217,7 +312,7 @@ func newHTTPClient(serverAddress string, opts TunnelDialOptions, maxIdleConns in
 		ResponseHeaderTimeout: 15 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		DialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-			return opts.DialContext(dialCtx, network, dialAddr)
+			return dialContext(dialCtx, network, dialAddr)
 		},
 	}
 	if scheme == "https" {
@@ -226,12 +321,7 @@ func newHTTPClient(serverAddress string, opts TunnelDialOptions, maxIdleConns in
 			MinVersion: tls.VersionTLS12,
 		}
 	}
-
-	return &http.Client{Transport: transport}, httpClientTarget{
-		scheme:     scheme,
-		urlHost:    urlHost,
-		headerHost: canonicalHeaderHost(urlHost, scheme),
-	}, nil
+	return transport
 }
 
 func dialStream(ctx context.Context, serverAddress string, opts TunnelDialOptions) (net.Conn, error) {
@@ -411,7 +501,7 @@ func dialStreamSplit(ctx context.Context, serverAddress string, opts TunnelDialO
 		return nil, err
 	}
 
-	authorizeURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: "/session"}).String()
+	authorizeURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: joinPathRoot(opts.PathRoot, "/session")}).String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, authorizeURL, nil)
 	if err != nil {
 		client.CloseIdleConnections()
@@ -446,9 +536,9 @@ func dialStreamSplit(ctx context.Context, serverAddress string, opts TunnelDialO
 		return nil, fmt.Errorf("stream authorize empty token")
 	}
 
-	pushURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: "/api/v1/upload", RawQuery: "token=" + url.QueryEscape(token)}).String()
-	pullURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: "/stream", RawQuery: "token=" + url.QueryEscape(token)}).String()
-	closeURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: "/api/v1/upload", RawQuery: "token=" + url.QueryEscape(token) + "&close=1"}).String()
+	pushURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: joinPathRoot(opts.PathRoot, "/api/v1/upload"), RawQuery: "token=" + url.QueryEscape(token)}).String()
+	pullURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: joinPathRoot(opts.PathRoot, "/stream"), RawQuery: "token=" + url.QueryEscape(token)}).String()
+	closeURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: joinPathRoot(opts.PathRoot, "/api/v1/upload"), RawQuery: "token=" + url.QueryEscape(token) + "&close=1"}).String()
 
 	connCtx, cancel := context.WithCancel(context.Background())
 	c := &streamSplitConn{
@@ -741,7 +831,7 @@ func dialPoll(ctx context.Context, serverAddress string, opts TunnelDialOptions)
 		return nil, err
 	}
 
-	authorizeURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: "/session"}).String()
+	authorizeURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: joinPathRoot(opts.PathRoot, "/session")}).String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, authorizeURL, nil)
 	if err != nil {
 		client.CloseIdleConnections()
@@ -776,9 +866,9 @@ func dialPoll(ctx context.Context, serverAddress string, opts TunnelDialOptions)
 		return nil, fmt.Errorf("poll authorize empty token")
 	}
 
-	pushURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: "/api/v1/upload", RawQuery: "token=" + url.QueryEscape(token)}).String()
-	pullURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: "/stream", RawQuery: "token=" + url.QueryEscape(token)}).String()
-	closeURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: "/api/v1/upload", RawQuery: "token=" + url.QueryEscape(token) + "&close=1"}).String()
+	pushURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: joinPathRoot(opts.PathRoot, "/api/v1/upload"), RawQuery: "token=" + url.QueryEscape(token)}).String()
+	pullURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: joinPathRoot(opts.PathRoot, "/stream"), RawQuery: "token=" + url.QueryEscape(token)}).String()
+	closeURL := (&url.URL{Scheme: target.scheme, Host: target.urlHost, Path: joinPathRoot(opts.PathRoot, "/api/v1/upload"), RawQuery: "token=" + url.QueryEscape(token) + "&close=1"}).String()
 
 	connCtx, cancel := context.WithCancel(context.Background())
 	c := &pollConn{
