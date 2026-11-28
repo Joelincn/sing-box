@@ -112,6 +112,26 @@ func (c *ProtocolConfig) Validate() error {
 		return fmt.Errorf("invalid http_mask_mode: %s, must be one of: legacy, stream, poll, auto, ws", c.HTTPMaskMode)
 	}
 
+	// Validate the path root here: silently dropping an invalid segment would
+	// change the tunnel path and surface as an opaque 404 from the server.
+	if v := strings.TrimSpace(c.HTTPMaskPathRoot); v != "" {
+		v = strings.Trim(v, "/")
+		if v == "" || strings.Contains(v, "/") {
+			return fmt.Errorf("invalid http_mask_path_root: must be a single path segment")
+		}
+		for i := 0; i < len(v); i++ {
+			ch := v[i]
+			switch {
+			case ch >= 'a' && ch <= 'z':
+			case ch >= 'A' && ch <= 'Z':
+			case ch >= '0' && ch <= '9':
+			case ch == '_' || ch == '-':
+			default:
+				return fmt.Errorf("invalid http_mask_path_root: contains invalid character %q", ch)
+			}
+		}
+	}
+
 	return nil
 }
 
