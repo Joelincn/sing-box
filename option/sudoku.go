@@ -15,6 +15,7 @@ type SudokuOutboundOptions struct {
 	HTTPMaskMode       string   `json:"http_mask_mode,omitempty"`
 	HTTPMaskTLS        bool     `json:"http_mask_tls,omitempty"`
 	HTTPMaskHost       string   `json:"http_mask_host,omitempty"`
+	HTTPMaskPathRoot   string   `json:"http_mask_path_root,omitempty"`
+	HTTPMaskMultiplex  string   `json:"http_mask_multiplex,omitempty"`
 	HTTPMaskStrategy   string   `json:"http_mask_strategy,omitempty"`
 }
-
