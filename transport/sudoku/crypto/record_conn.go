@@ -14,7 +14,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -366,7 +365,7 @@ func (c *RecordConn) Write(p []byte) (int, error) {
 		_ = aead.Seal(dst[:0], header[:], chunk, header[:])
 
 		_, err := c.Conn.Write(frame)
-	
+
 		if err != nil {
 			return total, err
 		}
@@ -408,12 +407,12 @@ func (c *RecordConn) Read(p []byte) (int, error) {
 
 	body := make([]byte, bodyLen)
 	if _, err := io.ReadFull(c.Conn, body); err != nil {
-	
+
 		return 0, err
 	}
 	n, plain, err := c.open(body, p)
 	if plain == nil {
-	
+
 		return n, err
 	}
 	// p was too small for the record: keep the frame until it is drained.
@@ -474,7 +473,7 @@ func (c *RecordConn) drainPlain(dst []byte) int {
 
 func (c *RecordConn) releaseReadFrame() {
 	if c.readFrame != nil {
-	
+
 	}
 	c.readFrame, c.readPlain, c.readOff = nil, nil, 0
 }

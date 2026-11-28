@@ -24,8 +24,11 @@
 | obfs 编解码 | 整体替换为 Mihomo 新版（`table/layout/ascii_mode/conn/packed/encode/downlink/...`），directional 走原生 `Table.OppositeDirection()` |
 | 写方向 | 必须用官方 `sudoku.NewConn(...)` 编码（早期自写的 `obfs_writer.go` 已删除） |
 | KIP 握手 | `kip.go` / `handshake_kip.go` / `session_keys.go` / `crypto/record_conn.go` 全部对齐；客户端发 ClientHello → 读 ServerHello → X25519 → `RecordConn.Rekey` |
+| 建连期握手 | early-handshake：KIP ClientHello 放进升级请求的 `?ed=` 参数，ServerHello 从响应头 `X-Sudoku-Early` 取回，服务端支持时省一个 RTT；不支持则自动回退到隧道内握手（与 Mihomo 一致） |
 | 会话首帧 | TCP：`WriteKIPMessage(conn, KIPTypeOpenTCP, socks5Addr)`。**不是**裸 SOCKS5 地址 |
-| UDP/UoT | TCP 握手后发 `KIPTypeStartUoT`，随后为 `u16 addrLen \| u16 payloadLen \| addr \| payload` 帧 |
+| UDP/UoT | TCP 握手后发 `KIPTypeStartUoT`，随后为 `u16 addrLen \| u16 payloadLen \| addr \| payload` 帧。回程地址只接受 IP 字面量，不做 DNS |
+| 地址编码 | `AppendAddress` 与上游一致：IPv4-mapped IPv6 编成 IPv4，IPv6 zone 丢弃 |
+| 路径校验 | `http_mask_path_root` 在 `Validate()` 里校验（单段 + `[A-Za-z0-9_-]`），避免拼错时静默退化成 `/ws` 导致看不懂的 404 |
 | 服务端路径 | 已删除（本项目不出接入站）。旧版 pre-KIP + 自造 UoT magic 的实现与实际协议不符 |
 
 ## 三、踩过的坑（按现象）
@@ -45,15 +48,24 @@
 
 | 节点 | 结果 |
 | --- | --- |
-| 新加坡（`up_entropy_down_ascii`） | `https://www.gstatic.com/generate_204` → **204**，握手 143ms |
+| 新加坡（`up_entropy_down_ascii`） | `https://www.gstatic.com/generate_204` → **204**，`www.google.com` → **200** |
 | 美国（`up_ascii_down_entropy`） | **204** |
 | 新加坡 UDP | DNS 查询经 UoT 到 `8.8.8.8:53`，收到 65 字节响应（ID 匹配） |
 | 德国（`prefer_entropy`） | 404（ws 鉴权失败，本地 key/path_root 长度与另两个不一致，疑为抄录缺失） |
+
+新加坡节点实测走了 early-handshake（服务端在升级响应里回了 ServerHello）。
+
+离线回归测试（`go test ./transport/sudoku/...`）：
+
+- UoT 帧布局、多帧往返、地址填充丢弃
+- 四种 ascii 模式的上行编解码往返、packed 下行往返、directional 表契约
+- ws 鉴权 token 的生成/校验/过期/错 key 矩阵
+- 地址编码往返（IPv4/IPv6/域名/IPv4-mapped/zone 丢弃）
 
 编译验证：windows amd64 / linux amd64 / linux arm64 三平台。
 
 ## 五、未做
 
 - `multiplex: on`（KIP 会话复用，需要 `multiplex/` 子包）
-- HTTP 隧道建连时的 early-handshake（`?ed=` 预置 KIP，纯性能优化）
+- `stream`/`poll` 模式的建连期握手（当前会自动回退成「隧道建好后再握手」，功能正常但多一个 RTT）
 - 入站（server）侧

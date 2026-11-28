@@ -76,6 +76,12 @@ type TunnelDialOptions struct {
 	// DialContext overrides how the HTTP tunnel dials raw TCP/TLS connections.
 	// It must not be nil; passing nil is a programming error.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// EarlyHandshake carries the KIP handshake inside the tunnel upgrade
+	// request (see ClientEarlyHandshake).
+	EarlyHandshake *ClientEarlyHandshake
+	// Upgrade runs the handshake over the established tunnel stream when the
+	// early handshake was not used or did not complete. Optional.
+	Upgrade func(raw net.Conn) (net.Conn, error)
 }
 
 // normalizePathRoot normalizes the configured path root into "/<segment>" form.
@@ -128,30 +134,40 @@ func DialTunnel(ctx context.Context, serverAddress string, opts TunnelDialOption
 		return nil, fmt.Errorf("legacy mode does not use http tunnel")
 	}
 
+	var (
+		conn net.Conn
+		err  error
+	)
 	switch mode {
 	case TunnelModeStream:
-		return dialStreamFn(ctx, serverAddress, opts)
+		conn, err = dialStreamFn(ctx, serverAddress, opts)
 	case TunnelModePoll:
-		return dialPollFn(ctx, serverAddress, opts)
+		conn, err = dialPollFn(ctx, serverAddress, opts)
 	case TunnelModeWS:
-		return dialWSGobwas(ctx, serverAddress, opts)
+		conn, err = dialWSGobwas(ctx, serverAddress, opts)
 	case TunnelModeAuto:
 		// "stream" can hang on some CDNs that buffer uploads until request body completes.
 		// Keep it on a short leash so we can fall back to poll within the caller's deadline.
 		streamCtx, cancelX := context.WithTimeout(ctx, 3*time.Second)
-		c, errX := dialStreamFn(streamCtx, serverAddress, opts)
+		conn, err = dialStreamFn(streamCtx, serverAddress, opts)
 		cancelX()
-		if errX == nil {
-			return c, nil
+		if err != nil {
+			var errPoll error
+			conn, errPoll = dialPollFn(ctx, serverAddress, opts)
+			if errPoll != nil {
+				return nil, fmt.Errorf("auto tunnel failed: stream: %v; poll: %w", err, errPoll)
+			}
 		}
-		c, errP := dialPollFn(ctx, serverAddress, opts)
-		if errP == nil {
-			return c, nil
-		}
-		return nil, fmt.Errorf("auto tunnel failed: stream: %v; poll: %w", errX, errP)
 	default:
-		return dialStreamFn(ctx, serverAddress, opts)
+		conn, err = dialStreamFn(ctx, serverAddress, opts)
 	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Finish the handshake: use the session keys from the early handshake when
+	// the server answered it, otherwise run the handshake over the stream.
+	return applyEarlyHandshakeOrUpgrade(conn, opts)
 }
 
 var (

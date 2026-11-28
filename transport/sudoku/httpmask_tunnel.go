@@ -73,8 +73,13 @@ func (s *HTTPMaskTunnelServer) WrapConn(rawConn net.Conn) (handshakeConn net.Con
 
 type TunnelDialer func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// DialHTTPMaskTunnel dials a CDN-capable HTTP tunnel (stream/poll/auto) and returns a stream carrying raw Sudoku bytes.
-func DialHTTPMaskTunnel(ctx context.Context, serverAddress string, cfg *ProtocolConfig, dial TunnelDialer) (net.Conn, error) {
+// DialHTTPMaskTunnel dials a CDN-capable HTTP tunnel (stream/poll/auto/ws) and
+// returns a stream carrying raw Sudoku bytes.
+//
+// When upgrade is non-nil the KIP handshake is carried inside the tunnel
+// establishment (early handshake) and the returned conn is already a session
+// conn; otherwise upgrade runs after the tunnel is up.
+func DialHTTPMaskTunnel(ctx context.Context, serverAddress string, cfg *ProtocolConfig, dial TunnelDialer, upgrade func(net.Conn) (net.Conn, error)) (net.Conn, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config is required")
 	}
@@ -86,6 +91,18 @@ func DialHTTPMaskTunnel(ctx context.Context, serverAddress string, cfg *Protocol
 	default:
 		return nil, fmt.Errorf("http_mask_mode=%q does not use http tunnel", cfg.HTTPMaskMode)
 	}
+
+	var (
+		earlyHandshake *httpmask.ClientEarlyHandshake
+		err            error
+	)
+	if upgrade != nil {
+		earlyHandshake, err = newClientHTTPMaskEarlyHandshake(cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return httpmask.DialTunnel(ctx, serverAddress, httpmask.TunnelDialOptions{
 		Mode:         cfg.HTTPMaskMode,
 		TLSEnabled:   cfg.HTTPMaskTLSEnabled,
@@ -94,7 +111,32 @@ func DialHTTPMaskTunnel(ctx context.Context, serverAddress string, cfg *Protocol
 		Multiplex:    cfg.HTTPMaskMultiplex,
 		// Auth must use the canonical public seed (same as the server-side
 		// ServerAEADSeed), not the raw user key. Matches upstream/Mihomo.
-		AuthKey:     ClientAEADSeed(cfg.Key),
-		DialContext: dial,
+		AuthKey:        ClientAEADSeed(cfg.Key),
+		EarlyHandshake: earlyHandshake,
+		Upgrade:        upgrade,
+		DialContext:    dial,
 	})
+}
+
+// newClientHTTPMaskEarlyHandshake builds the client early-handshake payload for
+// this config (a ClientHello encoded with the tunnel's table).
+func newClientHTTPMaskEarlyHandshake(cfg *ProtocolConfig) (*httpmask.ClientEarlyHandshake, error) {
+	choice, err := pickClientTable(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return NewHTTPMaskClientEarlyHandshake(
+		EarlyCodecConfig{
+			PSK:                ClientAEADSeed(cfg.Key),
+			AEAD:               cfg.AEADMethod,
+			EnablePureDownlink: cfg.EnablePureDownlink,
+			PaddingMin:         cfg.PaddingMin,
+			PaddingMax:         cfg.PaddingMax,
+		},
+		choice.Table,
+		choice.Hint,
+		choice.HasHint,
+		kipUserHashFromKey(cfg.Key),
+		KIPFeatAll,
+	)
 }

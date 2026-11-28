@@ -190,4 +190,3 @@ func normalizeHTTPMaskStrategy(strategy string) string {
 		return s
 	}
 }
-

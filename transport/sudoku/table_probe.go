@@ -10,7 +10,7 @@ import (
 	"net"
 	"time"
 
-		"github.com/sagernet/sing-box/transport/sudoku/crypto"
+	"github.com/sagernet/sing-box/transport/sudoku/crypto"
 	"github.com/sagernet/sing-box/transport/sudoku/obfs/sudoku"
 )
 
