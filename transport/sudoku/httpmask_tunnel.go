@@ -92,6 +92,9 @@ func DialHTTPMaskTunnel(ctx context.Context, serverAddress string, cfg *Protocol
 		HostOverride: cfg.HTTPMaskHost,
 		PathRoot:     cfg.HTTPMaskPathRoot,
 		Multiplex:    cfg.HTTPMaskMultiplex,
-		DialContext:  dial,
+		// Auth must use the canonical public seed (same as the server-side
+		// ServerAEADSeed), not the raw user key. Matches upstream/Mihomo.
+		AuthKey:     ClientAEADSeed(cfg.Key),
+		DialContext: dial,
 	})
 }
