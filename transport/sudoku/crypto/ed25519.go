@@ -82,4 +82,3 @@ func RecoverPublicKey(keyHex string) (*edwards25519.Point, error) {
 func EncodePoint(p *edwards25519.Point) string {
 	return hex.EncodeToString(p.Bytes())
 }
-
