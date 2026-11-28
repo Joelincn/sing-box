@@ -25,6 +25,7 @@ const (
 	TypeShadowTLS          = "shadowtls"
 	TypeAnyTLS             = "anytls"
 	TypeMieru              = "mieru"
+	TypeSudoku             = "sudoku"
 	TypeShadowsocksR       = "shadowsocksr"
 	TypeVLESS              = "vless"
 	TypeTUIC               = "tuic"
@@ -121,6 +122,8 @@ func ProxyDisplayName(proxyType string) string {
 		return "IKEv2 Server"
 	case TypeMieru:
 		return "Mieru"
+	case TypeSudoku:
+		return "Sudoku"
 	case TypeOpenConnect:
 		return "OpenConnect"
 	case TypeOpenVPNClient:
