@@ -42,18 +42,32 @@
 4. ws 101 后立刻 `EOF` / `ws closed: 1000`
    - 握手后直接发裸地址，服务端按 KIP 消息解析失败。改为 `KIPTypeOpenTCP` 后正常。
 5. `unexpected HTTP response status: 404`（sing-box 内）
-   - 测试配置里的 key 抄漏了字符（42 vs 43），ws 鉴权失败。协议实现本身没问题。
+   - 测试配置里的凭据抄漏了字符（sg 的 key 42 vs 43，de 的 key/path_root 都缺字符），ws 鉴权失败。
+     用 Mihomo 官方内核跑同一份配置同样 404，可确认与实现无关。
 
 ## 四、实测结果（2026-11-28，本机）
 
 | 节点 | 结果 |
 | --- | --- |
 | 新加坡（`up_entropy_down_ascii`） | `https://www.gstatic.com/generate_204` → **204**，`www.google.com` → **200** |
-| 美国（`up_ascii_down_entropy`） | **204** |
+| 美国（`up_ascii_down_entropy`） | **204**，`www.google.com` → **200** |
+| 德国（`prefer_entropy`） | **204**，`www.google.com` → **200**，`api.ipify.org` → **200** |
 | 新加坡 UDP | DNS 查询经 UoT 到 `8.8.8.8:53`，收到 65 字节响应（ID 匹配） |
-| 德国（`prefer_entropy`） | 404（ws 鉴权失败，本地 key/path_root 长度与另两个不一致，疑为抄录缺失） |
 
-新加坡节点实测走了 early-handshake（服务端在升级响应里回了 ServerHello）。
+三个节点都走了 early-handshake（服务端在升级响应里回了 ServerHello）。
+
+### 德国节点那次 404 的结论
+
+不是协议实现问题，是抄录的凭据缺字符。用 Mihomo 官方内核做对照实验可以定性：
+
+| 客户端 | 新加坡 | 德国（错误凭据） |
+| --- | --- | --- |
+| Mihomo v1.19.34 | 204 | 404 |
+| 本实现 | 204 | 404 |
+
+换成订阅原文（key 43 字符含 `...JfKjfzzMi8`、path_root 43 字符 `t0YvG8Gui3lvP60XpCjAT_VDoo3P4PgtZ7L01bmvwEM`）后立刻 **204**。
+
+> 这个方法值得记住：拿 Mihomo 官方内核跑同一份配置，可以快速区分「凭据/服务端问题」和「本实现没对齐」。以后遇到单节点异常先跑这个对照。
 
 离线回归测试（`go test ./transport/sudoku/...`）：
 
