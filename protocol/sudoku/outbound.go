@@ -27,10 +27,10 @@ func RegisterOutbound(registry *outbound.Registry) {
 
 type Outbound struct {
 	outbound.Adapter
-	ctx            context.Context
-	dialer         N.Dialer
-	server         M.Socksaddr
-	baseConf       sudokut.ProtocolConfig
+	ctx              context.Context
+	dialer           N.Dialer
+	server           M.Socksaddr
+	baseConf         sudokut.ProtocolConfig
 	httpMaskStrategy string
 }
 
@@ -55,6 +55,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	tableType := strings.TrimSpace(options.ASCII)
 	if tableType == "" {
 		tableType = "prefer_ascii"
+	}
+	uplinkMode, downlinkMode, directional, err := sudokut.ParseDirectionalASCII(tableType)
+	if err != nil {
+		return nil, err
 	}
 
 	paddingMin := defaultConf.PaddingMin
@@ -90,6 +94,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		HTTPMaskMode:            defaultConf.HTTPMaskMode,
 		HTTPMaskTLSEnabled:      options.HTTPMaskTLS,
 		HTTPMaskHost:            options.HTTPMaskHost,
+		HTTPMaskPathRoot:        options.HTTPMaskPathRoot,
+		HTTPMaskMultiplex:       options.HTTPMaskMultiplex,
 	}
 	if options.AEADMethod != "" {
 		baseConf.AEADMethod = options.AEADMethod
@@ -98,7 +104,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		baseConf.HTTPMaskMode = options.HTTPMaskMode
 	}
 
-	tables, err := sudokut.NewTablesWithCustomPatterns(sudokut.ClientAEADSeed(options.Key), tableType, options.CustomTable, options.CustomTables)
+	tables, err := sudokut.NewTablesWithCustomPatterns(sudokut.ClientAEADSeed(options.Key), uplinkMode, options.CustomTable, options.CustomTables)
 	if err != nil {
 		return nil, E.Cause(err, "build table(s)")
 	}
@@ -107,9 +113,19 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	} else {
 		baseConf.Tables = tables
 	}
+	if directional {
+		downTables, err := sudokut.NewTablesWithCustomPatterns(sudokut.ClientAEADSeed(options.Key), downlinkMode, options.CustomTable, options.CustomTables)
+		if err != nil {
+			return nil, E.Cause(err, "build downlink table(s)")
+		}
+		// Directional mode: uplink uses Tables/Table, downlink uses TableDownlink.
+		// Rotation (multiple tables) is not combined with directional mode;
+		// the first downlink table is used.
+		baseConf.TableDownlink = downTables[0]
+	}
 
 	return &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeSudoku, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
+		Adapter:          outbound.NewAdapterWithDialerOptions(C.TypeSudoku, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
 		ctx:              ctx,
 		dialer:           outboundDialer,
 		server:           options.ServerOptions.Build(),
@@ -159,7 +175,7 @@ func (h *Outbound) dialTCP(ctx context.Context, destination M.Socksaddr) (net.Co
 	)
 	if !cfg.DisableHTTPMask {
 		switch strings.ToLower(strings.TrimSpace(cfg.HTTPMaskMode)) {
-		case "stream", "poll", "auto":
+		case "stream", "poll", "auto", "ws":
 			rawConn, err = sudokut.DialHTTPMaskTunnel(ctx, cfg.ServerAddress, &cfg, dialFn)
 		}
 	}
@@ -180,7 +196,7 @@ func (h *Outbound) dialTCP(ctx context.Context, destination M.Socksaddr) (net.Co
 	handshakeCfg := cfg
 	if !handshakeCfg.DisableHTTPMask {
 		switch strings.ToLower(strings.TrimSpace(handshakeCfg.HTTPMaskMode)) {
-		case "stream", "poll", "auto":
+		case "stream", "poll", "auto", "ws":
 			handshakeCfg.DisableHTTPMask = true
 		}
 	}
@@ -219,7 +235,7 @@ func (h *Outbound) dialUoT(ctx context.Context) (net.PacketConn, error) {
 	)
 	if !cfg.DisableHTTPMask {
 		switch strings.ToLower(strings.TrimSpace(cfg.HTTPMaskMode)) {
-		case "stream", "poll", "auto":
+		case "stream", "poll", "auto", "ws":
 			rawConn, err = sudokut.DialHTTPMaskTunnel(ctx, cfg.ServerAddress, &cfg, dialFn)
 		}
 	}
@@ -240,7 +256,7 @@ func (h *Outbound) dialUoT(ctx context.Context) (net.PacketConn, error) {
 	handshakeCfg := cfg
 	if !handshakeCfg.DisableHTTPMask {
 		switch strings.ToLower(strings.TrimSpace(handshakeCfg.HTTPMaskMode)) {
-		case "stream", "poll", "auto":
+		case "stream", "poll", "auto", "ws":
 			handshakeCfg.DisableHTTPMask = true
 		}
 	}
@@ -257,4 +273,3 @@ func (h *Outbound) dialUoT(ctx context.Context) (net.PacketConn, error) {
 	success = true
 	return sudokut.NewUoTPacketConn(c), nil
 }
-
