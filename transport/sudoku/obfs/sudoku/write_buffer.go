@@ -3,7 +3,6 @@ package sudoku
 import (
 	"io"
 	"math"
-
 )
 
 const (
