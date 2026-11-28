@@ -2,10 +2,14 @@ package sudoku
 
 import "fmt"
 
+// TableSet is a small helper for managing multiple Sudoku tables (e.g. for per-connection rotation).
+// It is intentionally decoupled from the tunnel/app layers.
 type TableSet struct {
 	Tables []*Table
 }
 
+// NewTableSet builds one or more tables from key/mode and a list of custom X/P/V patterns.
+// If patterns is empty, it builds a single default table (customPattern="").
 func NewTableSet(key string, mode string, patterns []string) (*TableSet, error) {
 	if len(patterns) == 0 {
 		t, err := NewTableWithCustom(key, mode, "")
@@ -32,4 +36,3 @@ func (ts *TableSet) Candidates() []*Table {
 	}
 	return ts.Tables
 }
-
