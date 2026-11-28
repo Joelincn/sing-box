@@ -28,6 +28,13 @@ type ProtocolConfig struct {
 	// When Tables is set, Table may be nil.
 	Tables []*sudoku.Table
 
+	// TableDownlink is the optional separate table for the downlink direction
+	// (server-to-client) in directional ASCII modes ("up_ascii_down_entropy",
+	// "up_entropy_down_ascii"). When set, the uplink uses Table (or the picked
+	// entry from Tables) while the downlink decodes/encodes with TableDownlink.
+	// Nil means uplink and downlink share the same table.
+	TableDownlink *sudoku.Table
+
 	// Padding insertion ratio (0-100). Must satisfy PaddingMax >= PaddingMin.
 	PaddingMin int
 	PaddingMax int
@@ -57,6 +64,15 @@ type ProtocolConfig struct {
 
 	// HTTPMaskHost optionally overrides the HTTP Host header / SNI host for HTTP tunnel modes (client-side).
 	HTTPMaskHost string
+
+	// HTTPMaskPathRoot optionally prefixes all HTTP mask API paths with a first-level segment.
+	// Example: "aabbcc" => "/aabbcc/session", "/aabbcc/api/v1/upload", ...
+	HTTPMaskPathRoot string
+
+	// HTTPMaskMultiplex controls HTTP transport reuse: "auto" shares the
+	// underlying transport across tunnels; "on" is reserved for session mux.
+	// Empty/off disables reuse. Matches upstream Sudoku semantics.
+	HTTPMaskMultiplex string
 }
 
 func (c *ProtocolConfig) Validate() error {
@@ -98,9 +114,9 @@ func (c *ProtocolConfig) Validate() error {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(c.HTTPMaskMode)) {
-	case "", "legacy", "stream", "poll", "auto":
+	case "", "legacy", "stream", "poll", "auto", "ws":
 	default:
-		return fmt.Errorf("invalid http_mask_mode: %s, must be one of: legacy, stream, poll, auto", c.HTTPMaskMode)
+		return fmt.Errorf("invalid http_mask_mode: %s, must be one of: legacy, stream, poll, auto, ws", c.HTTPMaskMode)
 	}
 
 	return nil
@@ -142,4 +158,3 @@ func (c *ProtocolConfig) tableCandidates() []*sudoku.Table {
 	}
 	return nil
 }
-
