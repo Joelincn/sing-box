@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -124,7 +125,7 @@ func (c *UoTPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return 0, nil, err
 		}
 
-		udpAddr, addrErr := net.ResolveUDPAddr("udp", addr)
+		udpAddr, addrErr := uotUDPAddr(addr)
 		if payloadLen > len(p) {
 			if discardErr := discardBytes(c.conn, payloadLen); discardErr != nil {
 				return 0, nil, discardErr
@@ -187,4 +188,23 @@ func discardBytes(r io.Reader, n int) error {
 	}
 	_, err := io.CopyN(io.Discard, r, int64(n))
 	return err
+}
+
+// uotUDPAddr converts a datagram peer to a *net.UDPAddr without resolving
+// names: only IP literals are accepted, matching upstream (a datagram whose
+// address cannot be parsed is dropped instead of triggering a DNS lookup).
+func uotUDPAddr(addr string) (*net.UDPAddr, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil, fmt.Errorf("non-literal address: %q", host)
+	}
+	return &net.UDPAddr{IP: ip, Port: int(port)}, nil
 }
