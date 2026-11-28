@@ -69,6 +69,10 @@ type TunnelDialOptions struct {
 	// transport across tunnels (no session mux); "on" is reserved for session
 	// mux. Empty/off disables reuse. Matches upstream Sudoku semantics.
 	Multiplex string
+	// AuthKey is the user key used to derive the WebSocket tunnel auth token
+	// (HMAC). Required by servers that verify the ws handshake. Matches
+	// upstream Sudoku semantics.
+	AuthKey string
 	// DialContext overrides how the HTTP tunnel dials raw TCP/TLS connections.
 	// It must not be nil; passing nil is a programming error.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -130,7 +134,7 @@ func DialTunnel(ctx context.Context, serverAddress string, opts TunnelDialOption
 	case TunnelModePoll:
 		return dialPollFn(ctx, serverAddress, opts)
 	case TunnelModeWS:
-		return dialWS(ctx, serverAddress, opts)
+		return dialWSGobwas(ctx, serverAddress, opts)
 	case TunnelModeAuto:
 		// "stream" can hang on some CDNs that buffer uploads until request body completes.
 		// Keep it on a short leash so we can fall back to poll within the caller's deadline.

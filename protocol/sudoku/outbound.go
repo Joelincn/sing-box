@@ -56,10 +56,6 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if tableType == "" {
 		tableType = "prefer_ascii"
 	}
-	uplinkMode, downlinkMode, directional, err := sudokut.ParseDirectionalASCII(tableType)
-	if err != nil {
-		return nil, err
-	}
 
 	paddingMin := defaultConf.PaddingMin
 	paddingMax := defaultConf.PaddingMax
@@ -104,7 +100,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		baseConf.HTTPMaskMode = options.HTTPMaskMode
 	}
 
-	tables, err := sudokut.NewTablesWithCustomPatterns(sudokut.ClientAEADSeed(options.Key), uplinkMode, options.CustomTable, options.CustomTables)
+	// NewTableWithCustom natively supports directional modes
+	// (up_ascii_down_entropy/up_entropy_down_ascii): the returned table
+	// carries its opposite-direction table internally (see OppositeDirection).
+	tables, err := sudokut.NewTablesWithCustomPatterns(sudokut.ClientAEADSeed(options.Key), tableType, options.CustomTable, options.CustomTables)
 	if err != nil {
 		return nil, E.Cause(err, "build table(s)")
 	}
@@ -112,16 +111,6 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		baseConf.Table = tables[0]
 	} else {
 		baseConf.Tables = tables
-	}
-	if directional {
-		downTables, err := sudokut.NewTablesWithCustomPatterns(sudokut.ClientAEADSeed(options.Key), downlinkMode, options.CustomTable, options.CustomTables)
-		if err != nil {
-			return nil, E.Cause(err, "build downlink table(s)")
-		}
-		// Directional mode: uplink uses Tables/Table, downlink uses TableDownlink.
-		// Rotation (multiple tables) is not combined with directional mode;
-		// the first downlink table is used.
-		baseConf.TableDownlink = downTables[0]
 	}
 
 	return &Outbound{
@@ -210,7 +199,9 @@ func (h *Outbound) dialTCP(ctx context.Context, destination M.Socksaddr) (net.Co
 		_ = c.Close()
 		return nil, fmt.Errorf("encode target address failed: %w", err)
 	}
-	if _, err := c.Write(addrBuf); err != nil {
+	// The server expects a KIP OpenTCP control message carrying the target
+	// address (same as upstream Mihomo), not a bare SOCKS5 address.
+	if err := sudokut.WriteKIPMessage(c, sudokut.KIPTypeOpenTCP, addrBuf); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("send target address failed: %w", err)
 	}
@@ -265,7 +256,9 @@ func (h *Outbound) dialUoT(ctx context.Context) (net.PacketConn, error) {
 		return nil, err
 	}
 
-	if err := sudokut.WritePreface(c); err != nil {
+	// The server expects a KIP StartUoT control message before the datagram
+	// stream (same as upstream Mihomo).
+	if err := sudokut.WriteKIPMessage(c, sudokut.KIPTypeStartUoT, nil); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("send uot preface failed: %w", err)
 	}
