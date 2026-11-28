@@ -1,0 +1,59 @@
+# Sudoku 出站移植与联调记录
+
+更新时间：2026-11-28
+基线：`mustang`（reF1nd-testing@cd36ee30e / v1.15.0-alpha.14）
+
+## 一、范围
+
+只注册出站（`RegisterOutbound`），不提供入站，与 mieru 同策略。
+
+- `transport/sudoku/`：协议实现（ws 隧道 + KIP 握手 + obfs 编解码 + 记录层 + UoT）
+- `protocol/sudoku/outbound.go`：出站
+- `option/sudoku.go`：`SudokuOutboundOptions`
+- `constant/proxy.go` / `include/registry.go`：类型与注册接线
+
+对齐目标为 Mihomo `Meta` 分支的 `transport/sudoku`（实测 Mihomo 可用同一订阅）。
+
+## 二、关键实现点（与 Mihomo 逐文件对齐）
+
+| 组件 | 说明 |
+| --- | --- |
+| ws 隧道 | 改用 `github.com/gobwas/ws`（与 Mihomo 同款），`coder/websocket` 已移除。路径为 `/<path_root>/ws` |
+| ws 请求头 | `applyWSHeaders` 只发 UA/Accept/Accept-Language/Accept-Encoding/Cache-Control/Pragma + `X-Sudoku-Tunnel` + `X-Sudoku-Version`。**不能**再设 `Host`/`Connection` |
+| ws 鉴权 | `Authorization: Bearer <token>` + `?auth=<token>`，token 由 `ClientAEADSeed(key)` 派生 |
+| obfs 编解码 | 整体替换为 Mihomo 新版（`table/layout/ascii_mode/conn/packed/encode/downlink/...`），directional 走原生 `Table.OppositeDirection()` |
+| 写方向 | 必须用官方 `sudoku.NewConn(...)` 编码（早期自写的 `obfs_writer.go` 已删除） |
+| KIP 握手 | `kip.go` / `handshake_kip.go` / `session_keys.go` / `crypto/record_conn.go` 全部对齐；客户端发 ClientHello → 读 ServerHello → X25519 → `RecordConn.Rekey` |
+| 会话首帧 | TCP：`WriteKIPMessage(conn, KIPTypeOpenTCP, socks5Addr)`。**不是**裸 SOCKS5 地址 |
+| UDP/UoT | TCP 握手后发 `KIPTypeStartUoT`，随后为 `u16 addrLen \| u16 payloadLen \| addr \| payload` 帧 |
+| 服务端路径 | 已删除（本项目不出接入站）。旧版 pre-KIP + 自造 UoT magic 的实现与实际协议不符 |
+
+## 三、踩过的坑（按现象）
+
+1. `expected handshake response status code 101 but got 404`
+   - 原因是 `http.Transport` 走了环境代理（`ProxyFromEnvironment`），请求被代理返回 404。换 gobwas 直连后消失。
+2. `EOF`（ws 层）
+   - 我们的请求头里带了 `Host` 和 `Connection: keep-alive`，与 ws 握手自带的同名头重复 → 服务端直接断开。删掉后得到 101。
+3. `INVALID_SUDOKU_MAP_MISS`
+   - 下行模式不匹配：订阅是 `enable_pure_downlink: false`（packed 下行），本地默认 `true`。
+4. ws 101 后立刻 `EOF` / `ws closed: 1000`
+   - 握手后直接发裸地址，服务端按 KIP 消息解析失败。改为 `KIPTypeOpenTCP` 后正常。
+5. `unexpected HTTP response status: 404`（sing-box 内）
+   - 测试配置里的 key 抄漏了字符（42 vs 43），ws 鉴权失败。协议实现本身没问题。
+
+## 四、实测结果（2026-11-28，本机）
+
+| 节点 | 结果 |
+| --- | --- |
+| 新加坡（`up_entropy_down_ascii`） | `https://www.gstatic.com/generate_204` → **204**，握手 143ms |
+| 美国（`up_ascii_down_entropy`） | **204** |
+| 新加坡 UDP | DNS 查询经 UoT 到 `8.8.8.8:53`，收到 65 字节响应（ID 匹配） |
+| 德国（`prefer_entropy`） | 404（ws 鉴权失败，本地 key/path_root 长度与另两个不一致，疑为抄录缺失） |
+
+编译验证：windows amd64 / linux amd64 / linux arm64 三平台。
+
+## 五、未做
+
+- `multiplex: on`（KIP 会话复用，需要 `multiplex/` 子包）
+- HTTP 隧道建连时的 early-handshake（`?ed=` 预置 KIP，纯性能优化）
+- 入站（server）侧

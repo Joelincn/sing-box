@@ -1,9 +1,11 @@
 package sudoku
 
 import (
-	"fmt"
+	"encoding/hex"
 	"strings"
 	"sync"
+
+	"filippo.io/edwards25519"
 
 	"github.com/sagernet/sing-box/transport/sudoku/crypto"
 	"github.com/sagernet/sing-box/transport/sudoku/obfs/sudoku"
@@ -36,29 +38,9 @@ func cachedTable(key string, mode string, customPattern string) (*sudoku.Table, 
 
 // NewTablesWithCustomPatterns builds one or more obfuscation tables from x/v/p custom patterns.
 // When customTables is non-empty it overrides customTable (matching upstream Sudoku behavior).
-// ParseDirectionalASCII splits a directional ascii mode into (uplink, downlink) modes.
-// Supported values (case-insensitive, matching upstream Sudoku):
-//   - "prefer_entropy", "entropy", "": both directions prefer low-entropy layout
-//   - "prefer_ascii", "ascii": both directions prefer printable ASCII
-//   - "up_ascii_down_entropy": uplink ASCII, downlink entropy
-//   - "up_entropy_down_ascii": uplink entropy, downlink ASCII
-//
-// The second return value is false when both directions share one table.
-func ParseDirectionalASCII(tableType string) (uplink, downlink string, directional bool, err error) {
-	switch strings.ToLower(strings.TrimSpace(tableType)) {
-	case "", "prefer_entropy", "entropy":
-		return "prefer_entropy", "prefer_entropy", false, nil
-	case "prefer_ascii", "ascii":
-		return "prefer_ascii", "prefer_ascii", false, nil
-	case "up_ascii_down_entropy":
-		return "prefer_ascii", "prefer_entropy", true, nil
-	case "up_entropy_down_ascii":
-		return "prefer_entropy", "prefer_ascii", true, nil
-	default:
-		return "", "", false, fmt.Errorf("invalid ascii mode: %s", tableType)
-	}
-}
-
+// Directional ascii modes (up_ascii_down_entropy/up_entropy_down_ascii) are handled
+// natively by sudoku.NewTableWithCustom: the returned table carries its
+// opposite-direction table internally (see Table.OppositeDirection).
 func NewTablesWithCustomPatterns(key string, tableType string, customTable string, customTables []string) ([]*sudoku.Table, error) {
 	patterns := customTables
 	if len(patterns) == 0 && strings.TrimSpace(customTable) != "" {
@@ -79,14 +61,59 @@ func NewTablesWithCustomPatterns(key string, tableType string, customTable strin
 	return tables, nil
 }
 
-// ClientAEADSeed derives the shared public seed from a client key string.
-// If key is an ED25519 split/master private key, it recovers the public key and uses that instead,
-// ensuring client(private) and server(public) are wire compatible.
+// ClientAEADSeed returns a canonical "seed" that is stable between client private key material and server public key.
 func ClientAEADSeed(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+
+	b, err := hex.DecodeString(key)
+	if err != nil {
+		return key
+	}
+
+	// 32-byte hex is ambiguous: it can be either a compressed public key or a
+	// master private scalar. Official Sudoku runtime accepts public keys directly,
+	// so when the bytes already decode as a point, preserve that point verbatim.
+	if len(b) == 32 {
+		if p, err := new(edwards25519.Point).SetBytes(b); err == nil {
+			return hex.EncodeToString(p.Bytes())
+		}
+	}
+	if len(b) != 64 && len(b) != 32 {
+		return key
+	}
 	if recovered, err := crypto.RecoverPublicKey(key); err == nil {
 		return crypto.EncodePoint(recovered)
 	}
 	return key
+}
+
+// ServerAEADSeed returns a canonical seed for server-side configuration.
+//
+// When key is a public key (32-byte compressed point, hex), it returns the canonical point encoding.
+// When key is private key material (split/master scalar), it derives and returns the public key.
+func ServerAEADSeed(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+
+	b, err := hex.DecodeString(key)
+	if err != nil {
+		return key
+	}
+
+	// Prefer interpreting 32-byte hex as a public key point, to avoid accidental scalar parsing.
+	if len(b) == 32 {
+		if p, err := new(edwards25519.Point).SetBytes(b); err == nil {
+			return hex.EncodeToString(p.Bytes())
+		}
+	}
+
+	// Fall back to client-side rules for private key materials / other formats.
+	return ClientAEADSeed(key)
 }
 
 func GenKeyPair() (privateKey, publicKey string, err error) {
