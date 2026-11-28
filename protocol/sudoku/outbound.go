@@ -158,55 +158,61 @@ func (h *Outbound) dialTCP(ctx context.Context, destination M.Socksaddr) (net.Co
 		return h.dialer.DialContext(dialCtx, network, M.ParseSocksaddr(addr))
 	}
 
-	var (
-		rawConn net.Conn
-		err     error
-	)
-	if !cfg.DisableHTTPMask {
-		switch strings.ToLower(strings.TrimSpace(cfg.HTTPMaskMode)) {
-		case "stream", "poll", "auto", "ws":
-			rawConn, err = sudokut.DialHTTPMaskTunnel(ctx, cfg.ServerAddress, &cfg, dialFn)
-		}
-	}
-	if rawConn == nil && err == nil {
-		rawConn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.server)
-	}
-	if err != nil {
-		return nil, err
+	handshakeCfg, tunnelMode := handshakeConfig(cfg)
+	handshake := func(rawConn net.Conn) (net.Conn, error) {
+		return sudokut.ClientHandshakeWithOptions(rawConn, &handshakeCfg, sudokut.ClientHandshakeOptions{HTTPMaskStrategy: h.httpMaskStrategy})
 	}
 
-	success := false
-	defer func() {
-		if !success {
-			common.Close(rawConn)
-		}
-	}()
-
-	handshakeCfg := cfg
-	if !handshakeCfg.DisableHTTPMask {
-		switch strings.ToLower(strings.TrimSpace(handshakeCfg.HTTPMaskMode)) {
-		case "stream", "poll", "auto", "ws":
-			handshakeCfg.DisableHTTPMask = true
-		}
-	}
-	c, err := sudokut.ClientHandshakeWithOptions(rawConn, &handshakeCfg, sudokut.ClientHandshakeOptions{HTTPMaskStrategy: h.httpMaskStrategy})
+	c, err := h.openStream(ctx, cfg, tunnelMode, dialFn, handshake)
 	if err != nil {
 		return nil, err
 	}
 
 	addrBuf, err := sudokut.EncodeAddress(cfg.TargetAddress)
 	if err != nil {
-		_ = c.Close()
+		common.Close(c)
 		return nil, fmt.Errorf("encode target address failed: %w", err)
 	}
 	// The server expects a KIP OpenTCP control message carrying the target
 	// address (same as upstream Mihomo), not a bare SOCKS5 address.
 	if err := sudokut.WriteKIPMessage(c, sudokut.KIPTypeOpenTCP, addrBuf); err != nil {
-		_ = c.Close()
+		common.Close(c)
 		return nil, fmt.Errorf("send target address failed: %w", err)
 	}
 
-	success = true
+	return c, nil
+}
+
+// handshakeConfig returns the config to handshake with (HTTP mask disabled once
+// a tunnel carried the handshake) and whether a tunnel mode is in use.
+func handshakeConfig(cfg sudokut.ProtocolConfig) (sudokut.ProtocolConfig, bool) {
+	if cfg.DisableHTTPMask {
+		return cfg, false
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.HTTPMaskMode)) {
+	case "stream", "poll", "auto", "ws":
+		cfg.DisableHTTPMask = true
+		return cfg, true
+	}
+	return cfg, false
+}
+
+// openStream establishes the transport and runs the handshake. In tunnel mode
+// the handshake rides inside the tunnel establishment (early handshake) and
+// falls back to running it over the established stream, matching upstream.
+func (h *Outbound) openStream(ctx context.Context, cfg sudokut.ProtocolConfig, tunnelMode bool, dialFn func(context.Context, string, string) (net.Conn, error), handshake func(net.Conn) (net.Conn, error)) (net.Conn, error) {
+	if tunnelMode {
+		return sudokut.DialHTTPMaskTunnel(ctx, cfg.ServerAddress, &cfg, dialFn, handshake)
+	}
+	rawConn, err := h.dialer.DialContext(ctx, N.NetworkTCP, h.server)
+	if err != nil {
+		return nil, err
+	}
+	c, err := handshake(rawConn)
+	if err != nil {
+		common.Close(rawConn)
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -220,38 +226,12 @@ func (h *Outbound) dialUoT(ctx context.Context) (net.PacketConn, error) {
 		return h.dialer.DialContext(dialCtx, network, M.ParseSocksaddr(addr))
 	}
 
-	var (
-		rawConn net.Conn
-		err     error
-	)
-	if !cfg.DisableHTTPMask {
-		switch strings.ToLower(strings.TrimSpace(cfg.HTTPMaskMode)) {
-		case "stream", "poll", "auto", "ws":
-			rawConn, err = sudokut.DialHTTPMaskTunnel(ctx, cfg.ServerAddress, &cfg, dialFn)
-		}
-	}
-	if rawConn == nil && err == nil {
-		rawConn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.server)
-	}
-	if err != nil {
-		return nil, err
+	handshakeCfg, tunnelMode := handshakeConfig(cfg)
+	handshake := func(rawConn net.Conn) (net.Conn, error) {
+		return sudokut.ClientHandshakeWithOptions(rawConn, &handshakeCfg, sudokut.ClientHandshakeOptions{HTTPMaskStrategy: h.httpMaskStrategy})
 	}
 
-	success := false
-	defer func() {
-		if !success {
-			common.Close(rawConn)
-		}
-	}()
-
-	handshakeCfg := cfg
-	if !handshakeCfg.DisableHTTPMask {
-		switch strings.ToLower(strings.TrimSpace(handshakeCfg.HTTPMaskMode)) {
-		case "stream", "poll", "auto", "ws":
-			handshakeCfg.DisableHTTPMask = true
-		}
-	}
-	c, err := sudokut.ClientHandshakeWithOptions(rawConn, &handshakeCfg, sudokut.ClientHandshakeOptions{HTTPMaskStrategy: h.httpMaskStrategy})
+	c, err := h.openStream(ctx, cfg, tunnelMode, dialFn, handshake)
 	if err != nil {
 		return nil, err
 	}
@@ -259,10 +239,9 @@ func (h *Outbound) dialUoT(ctx context.Context) (net.PacketConn, error) {
 	// The server expects a KIP StartUoT control message before the datagram
 	// stream (same as upstream Mihomo).
 	if err := sudokut.WriteKIPMessage(c, sudokut.KIPTypeStartUoT, nil); err != nil {
-		_ = c.Close()
+		common.Close(c)
 		return nil, fmt.Errorf("send uot preface failed: %w", err)
 	}
 
-	success = true
 	return sudokut.NewUoTPacketConn(c), nil
 }
