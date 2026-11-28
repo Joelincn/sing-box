@@ -105,7 +105,13 @@ func downlinkMode(cfg *ProtocolConfig) byte {
 }
 
 func buildClientObfsConn(raw net.Conn, cfg *ProtocolConfig, table *sudoku.Table) net.Conn {
-	baseReader := sudoku.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, false)
+	// In directional mode the downlink uses TableDownlink while the uplink
+	// keeps using table. Otherwise both directions share table.
+	readTable := table
+	if cfg.TableDownlink != nil {
+		readTable = cfg.TableDownlink
+	}
+	baseReader := sudoku.NewConn(raw, readTable, cfg.PaddingMin, cfg.PaddingMax, false)
 	baseWriter := newSudokuObfsWriter(raw, table, cfg.PaddingMin, cfg.PaddingMax)
 	if cfg.EnablePureDownlink {
 		return &directionalConn{
@@ -114,7 +120,7 @@ func buildClientObfsConn(raw net.Conn, cfg *ProtocolConfig, table *sudoku.Table)
 			writer: baseWriter,
 		}
 	}
-	packed := sudoku.NewPackedConn(raw, table, cfg.PaddingMin, cfg.PaddingMax)
+	packed := sudoku.NewPackedConn(raw, readTable, cfg.PaddingMin, cfg.PaddingMax)
 	return &directionalConn{
 		Conn:   raw,
 		reader: packed,
@@ -299,4 +305,3 @@ func randomByte() byte {
 	}
 	return byte(time.Now().UnixNano())
 }
-
