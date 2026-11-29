@@ -177,3 +177,18 @@ selector 成员保持现状（selector 自身不拨测，key 全靠别人补）�
 - 基线自带问题（与补丁无关）：`experimental/boxdd` 在 Go 1.26.x 下链接
   失败，属上游预置不兼容；发布只编 `./cmd/sing-box`。
 - 嵌套补丁保持退役；`mustang-1.14.0` 未动。
+
+## 十二、alpha.15 基线升级（2026-11-29）
+
+- 新基线：`upstream/reF1nd-testing@9a4ee7e6b`（即 `v1.15.0-alpha.15-reF1nd`；
+  上游又重写了一次历史，alpha.14 的 `cd36ee30e` 已被同内容新哈希取代）。
+- 内容增量（相对 `cd36ee30e`）：30 个文件、+280/−401，集中在
+  `common/dialer/ebpf_self_bypass_*` 删除、`common/ktls`、`protocol/ebpf`、
+  `experimental/libbox/oomprofile` 拆成 go1.26/go1.27 两份、`clients/*`
+  子模块指针、`go.mod` 依赖升级（sing / sing-quic 新快照）。
+- 补丁 transplant：`git rebase --onto v1.15.0-alpha.15-reF1nd cd36ee30e mustang`，
+  12 个提交**零冲突**重放（上游改动面与我们的补丁集只在 `go.mod`/`go.sum`
+  重叠，且为不同行）。
+- 验证：`go test ./dns/...`、`go test ./transport/sudoku/...` 全绿；
+  三平台构建通过；sudoku 三节点（sg/us/de）实测 `generate_204` 均 204。
+- 备份：`mustang-pre-alpha15`（指向升级前 `45f34dc4a`）。
