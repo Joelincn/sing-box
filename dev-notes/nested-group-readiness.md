@@ -192,3 +192,24 @@ selector 成员保持现状（selector 自身不拨测，key 全靠别人补）�
 - 验证：`go test ./dns/...`、`go test ./transport/sudoku/...` 全绿；
   三平台构建通过；sudoku 三节点（sg/us/de）实测 `generate_204` 均 204。
 - 备份：`mustang-pre-alpha15`（指向升级前 `45f34dc4a`）。
+
+## 十三、alpha.16 基线升级（2026-12-05）
+
+- 新基线：`upstream/reF1nd-testing@56d79ab37`（= `v1.15.0-alpha.16-reF1nd.1`；
+  上游本次打了三个 alpha.16 tag，`.1` 为最新且与分支 tip 同一提交）。
+- 内容增量（相对 `9a4ee7e6b`）：198 文件、+16388/−5407，主要有
+  Cloudflare WARP MASQUE 客户端与 `cmd_generate_warp_masque`、连接失败探测
+  （`adapter/connection_failure*`）、eBPF 自绕过重构、TLS 客户端证书、
+  `sing`/`sing-quic`/`reF1nd/quic-go` 新快照。
+- 补丁 transplant：`git rebase --onto v1.15.0-alpha.16-reF1nd.1 9a4ee7e6b mustang`；
+  仅 mieru 两个提交在 `go.mod`/`go.sum` 冲突（上游 purego 0.10.0→0.11.3 与
+  我们的 mieru v3.37.0→v3.40.0 落在同一 hunk），解决为「上游 purego 0.11.3 +
+  mieru v3.40.0」；其余提交自动合并。
+- 构建踩坑：首次编译时模块下载卡死（`x/sys` zip 0 字节、quic-go 停在 105KB），
+  是上一条被终止的 `go build` 留下的模块缓存 `.lock`/`.tmp`。清理
+  `~/go/pkg/mod/cache/download/**/*.{lock,tmp}` 后重试即恢复正常（代理本身
+  测速 goproxy.cn 2MB/0.13s，不是网络问题）。
+- 验证：`go test ./transport/sudoku/... ./dns/...` 全绿；三平台构建通过
+  （`1.15.0-Mustang.alpha16-test`）；`sing-box check` OK；sudoku 三节点
+  （sg/us/de）`generate_204` 均 204，零报错。
+- 备份：`mustang-pre-alpha16`（指向升级前 `ed33b9a0d`）。
