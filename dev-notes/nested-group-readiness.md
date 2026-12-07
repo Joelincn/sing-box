@@ -213,3 +213,26 @@ selector 成员保持现状（selector 自身不拨测，key 全靠别人补）�
   （`1.15.0-Mustang.alpha16-test`）；`sing-box check` OK；sudoku 三节点
   （sg/us/de）`generate_204` 均 204，零报错。
 - 备份：`mustang-pre-alpha16`（指向升级前 `ed33b9a0d`）。
+
+## 十四、alpha.17 基线升级（2026-12-07）
+
+- 新基线：`upstream/reF1nd-testing@72b095a49`（= `v1.15.0-alpha.17-reF1nd`，
+  分支 tip；另有 `v1.15.0-alpha.17` = `fcb5e9cd7` 为上游自己的 Bump version）。
+- 内容增量（相对 `56d79ab37`）：141 文件、+18635/−4783，主要有
+  MASQUE 预留 IP / 客户端请求固定隧道 IP、endpoint 冷启动懒加载、
+  `sing-box generate warp-wireguard`、wireguard endpoint 重构，
+  以及 `sing`/`sing-tun`/`sing-quic`/`fswatch` 新快照。
+- 补丁 transplant：`git rebase --onto v1.15.0-alpha.17-reF1nd 56d79ab37 mustang`，
+  14 个提交**零冲突**（`go.mod`/`go.sum` 虽在重叠文件列表里，但本轮上游没动
+  mieru/purego 相关行，自动合并成功）。
+- 构建踩坑：新快照模块在 goproxy.cn 上反复僵死（`sing`/`sing-tun`/`sing-quic`
+  的 zip 卡 0 字节，curl 30s 无响应）。处置顺序：
+  (1) `pkill -9 -x go` + 删 `~/go/pkg/mod/cache/download/**/*.{lock,tmp}`；
+  (2) 用 `GOPROXY=direct GOSUMDB=off` 预下载（注意 `replace` 后的模块名是
+  `github.com/sagernet/sing` 等，不是 `github.com/reF1nd/sing`，后者会报
+  "not a known dependency"）；
+  (3) 编译/打包用 `GOPROXY=off` 复用缓存。
+- 验证：`go test ./transport/sudoku/... ./dns/...` 全绿；三平台构建通过
+  （`1.15.0-Mustang.alpha17-test`）；`sing-box check` OK；sudoku 三节点
+  （sg/us/de）`generate_204` 均 204，零报错。
+- 备份：`mustang-pre-alpha17`（指向升级前 `07f2e2902`）。
