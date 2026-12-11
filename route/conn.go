@@ -16,6 +16,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/common/connectretry"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/entryfailover"
 	"github.com/sagernet/sing-box/common/sniff"
@@ -41,46 +42,7 @@ import (
 var _ adapter.ConnectionManager = (*ConnectionManager)(nil)
 
 // ConnectRetryPolicy configures transparent retries of a failed TCP dial.
-type ConnectRetryPolicy struct {
-	Enabled     bool
-	MaxAttempts int
-	Delays      []time.Duration
-	Budget      time.Duration
-}
-
-const (
-	defaultConnectRetryMaxAttempts = 4
-	// Keep the retry budget close to a single dial timeout so a slow node
-	// cannot multiply total connect latency. Fast failures (refused, handshake
-	// rejected) still get all attempts; timeout failures get about two.
-	defaultConnectRetryBudget = 10 * time.Second
-)
-
-var defaultConnectRetryDelays = []time.Duration{0, time.Second, 2 * time.Second, 3 * time.Second}
-
-func (p ConnectRetryPolicy) normalized() ConnectRetryPolicy {
-	if p.MaxAttempts <= 0 {
-		p.MaxAttempts = defaultConnectRetryMaxAttempts
-	}
-	if len(p.Delays) == 0 {
-		p.Delays = defaultConnectRetryDelays
-	}
-	if p.Budget <= 0 {
-		p.Budget = defaultConnectRetryBudget
-	}
-	return p
-}
-
-func (p ConnectRetryPolicy) delayFor(attempt int) time.Duration {
-	if attempt <= 0 {
-		return 0
-	}
-	idx := attempt - 1
-	if idx >= len(p.Delays) {
-		idx = len(p.Delays) - 1
-	}
-	return p.Delays[idx]
-}
+type ConnectRetryPolicy = connectretry.Policy
 
 type ConnectionManager struct {
 	logger         logger.ContextLogger
@@ -89,7 +51,6 @@ type ConnectionManager struct {
 	entryFailover  *entryfailover.Manager
 	access         sync.Mutex
 	connections    list.List[io.Closer]
-	connectToken   atomic.Uint64
 }
 
 func NewConnectionManager(ctx context.Context, logger logger.ContextLogger, connectRetry ...ConnectRetryPolicy) *ConnectionManager {
@@ -100,7 +61,7 @@ func NewConnectionManager(ctx context.Context, logger logger.ContextLogger, conn
 	return &ConnectionManager{
 		logger:         logger,
 		urlTestHistory: service.PtrFromContext[urltest.HistoryStorage](ctx),
-		connectRetry:   policy.normalized(),
+		connectRetry:   policy.Normalized(),
 		entryFailover:  service.FromContext[*entryfailover.Manager](ctx),
 	}
 }
@@ -201,7 +162,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 	// Every transparent retry of this connection shares the token, so failure
 	// accounting downstream (load-balance circuit breaker, URL test trigger)
 	// counts one logical failure instead of one per attempt.
-	ctx = adapter.WithConnectAttemptToken(ctx, adapter.ConnectAttemptToken(m.connectToken.Add(1)))
+	ctx = adapter.WithConnectAttemptToken(ctx, adapter.NewConnectAttemptToken())
 	remoteConn, observedFailure, err := m.dialTCPWithRetry(ctx, this, &metadata)
 	if err != nil {
 		var remoteString string
@@ -944,7 +905,7 @@ func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer,
 		if !connectRetryable(ctx, err) {
 			break
 		}
-		delay := policy.delayFor(attempt)
+		delay := policy.DelayFor(attempt)
 		if time.Since(start)+delay >= policy.Budget {
 			m.logger.DebugContext(ctx, "connect retry budget exhausted after ", attempt, " attempt(s): ", err)
 			break
@@ -972,33 +933,8 @@ func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer,
 
 // connectRetryable reports whether a dial error is worth retrying.
 func connectRetryable(ctx context.Context, err error) bool {
-	if err == nil {
-		return false
-	}
-	if ctx.Err() != nil {
-		// The caller (application) gave up; do not keep retrying.
-		return false
-	}
-	if errors.Is(err, context.Canceled) {
-		return false
-	}
-	// Note: per-attempt dial timeouts (i/o timeout) are retryable; only the
-	// caller's own context cancellation stops the loop above.
 	if R.IsRejected(err) {
 		return false
 	}
-	message := err.Error()
-	for _, fatal := range []string{
-		"outbound not found",
-		"not resolved",
-		"invalid address",
-		"unsupported",
-		"no available outbound",
-		"missing fakeip record",
-	} {
-		if strings.Contains(message, fatal) {
-			return false
-		}
-	}
-	return true
+	return connectretry.Retryable(ctx, err)
 }

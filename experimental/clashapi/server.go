@@ -134,6 +134,11 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 			return nil, err
 		}
 	}
+	// Request contexts inherit the instance context, so handlers can resolve
+	// services (connect retry policy, outbound manager, ...) from r.Context().
+	s.httpServer.BaseContext = func(net.Listener) context.Context {
+		return s.ctx
+	}
 	//goland:noinspection GoDeprecation
 	//nolint:staticcheck
 	if options.StoreMode || options.StoreSelected || options.StoreFakeIP || options.CacheFile != "" || options.CacheID != "" {
