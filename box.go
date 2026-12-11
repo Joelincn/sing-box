@@ -3,7 +3,9 @@ package box
 import (
 	"context"
 	"io"
+	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +19,7 @@ import (
 	boxService "github.com/sagernet/sing-box/adapter/service"
 	"github.com/sagernet/sing-box/common/certificate"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/entryfailover"
 	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/netns"
 	"github.com/sagernet/sing-box/common/taskmonitor"
@@ -251,8 +254,43 @@ func New(options Options) (instance *Box, err error) {
 	}
 	service.MustRegister[adapter.DNSRouter](ctx, dnsRouter)
 	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
-	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
+	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"), routeConnectRetryPolicy(routeOptions.ConnectRetry))
 	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
+	if entryFailoverOptions := routeOptions.EntryFailover; entryFailoverOptions != nil && entryFailoverOptions.Enabled {
+		var (
+			seedQueryOptions adapter.DNSQueryOptions
+			seedQueryOnce    sync.Once
+		)
+		entryFailoverSeeds, entryFailoverTagDomains := collectEntrySeeds(options.Outbounds)
+		entryFailoverManager := entryfailover.New(
+			ctx,
+			logFactory.NewLogger("entry-failover"),
+			entryfailover.Policy{
+				FallbackDelay:    time.Duration(entryFailoverOptions.FallbackDelay),
+				RefreshInterval:  time.Duration(entryFailoverOptions.RefreshInterval),
+				MaxCandidates:    entryFailoverOptions.MaxCandidates,
+				MinSharedDomains: entryFailoverOptions.MinSharedDomains,
+				MaxZoneAddresses: entryFailoverOptions.MaxZoneAddresses,
+				IncludeZones:     entryFailoverOptions.IncludeZones,
+				ExcludeZones:     entryFailoverOptions.ExcludeZones,
+			},
+			entryFailoverSeeds,
+			entryFailoverTagDomains,
+			func(ctx context.Context, domain string) ([]netip.Addr, error) {
+				seedQueryOnce.Do(func() {
+					queryOptions, queryErr := dialer.NewDNSQueryOptions(ctx, nil, false)
+					if queryErr == nil {
+						seedQueryOptions = queryOptions
+					}
+				})
+				return dnsRouter.Lookup(ctx, domain, seedQueryOptions)
+			},
+		)
+		if entryFailoverManager != nil {
+			service.MustRegister[*entryfailover.Manager](ctx, entryFailoverManager)
+			internalServices = append(internalServices, entryFailoverManager)
+		}
+	}
 	networkManager, err := route.NewNetworkManager(ctx, logFactory.NewLogger("network"), routeOptions, dnsOptions)
 	if err != nil {
 		return nil, E.Cause(err, "initialize network manager")
@@ -834,4 +872,51 @@ func (s *Box) LogFactory() log.Factory {
 
 func (s *Box) ReloadChan() <-chan struct{} {
 	return s.reloadChan
+}
+
+func collectEntrySeeds(outbounds []option.Outbound) ([]string, map[string]string) {
+	seeds := make([]string, 0, len(outbounds))
+	tagDomains := make(map[string]string, len(outbounds))
+	seen := make(map[string]struct{}, len(outbounds))
+	for _, outboundOptions := range outbounds {
+		serverOptions, isServer := outboundOptions.Options.(option.ServerOptionsWrapper)
+		if !isServer {
+			continue
+		}
+		server := serverOptions.TakeServerOptions().Server
+		if server == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(server); err == nil {
+			continue
+		}
+		if !strings.Contains(server, ".") {
+			continue
+		}
+		server = strings.ToLower(strings.TrimSuffix(server, "."))
+		if outboundOptions.Tag != "" {
+			tagDomains[outboundOptions.Tag] = server
+		}
+		if _, loaded := seen[server]; loaded {
+			continue
+		}
+		seen[server] = struct{}{}
+		seeds = append(seeds, server)
+	}
+	return seeds, tagDomains
+}
+
+func routeConnectRetryPolicy(options *option.RouteConnectRetryOptions) route.ConnectRetryPolicy {
+	if options == nil || !options.Enabled {
+		return route.ConnectRetryPolicy{}
+	}
+	policy := route.ConnectRetryPolicy{
+		Enabled:     true,
+		MaxAttempts: options.MaxAttempts,
+		Budget:      time.Duration(options.Budget),
+	}
+	for _, delay := range options.Delays {
+		policy.Delays = append(policy.Delays, time.Duration(delay))
+	}
+	return policy
 }
