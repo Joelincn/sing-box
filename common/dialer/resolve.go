@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/entryfailover"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/bufio"
@@ -39,9 +40,11 @@ type resolveDialer struct {
 	initErr       error
 	queryOptions  adapter.DNSQueryOptions
 	fallbackDelay time.Duration
+	entryFailover *entryfailover.Manager
 }
 
 func NewResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, server string, queryOptions adapter.DNSQueryOptions, fallbackDelay time.Duration) ResolveDialer {
+	entryFailoverManager := service.FromContext[*entryfailover.Manager](ctx)
 	if parallelDialer, isParallel := dialer.(ParallelNetworkDialer); isParallel {
 		return &resolveParallelNetworkDialer{
 			resolveDialer{
@@ -52,6 +55,7 @@ func NewResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, serve
 				server:        server,
 				queryOptions:  queryOptions,
 				fallbackDelay: fallbackDelay,
+				entryFailover: entryFailoverManager,
 			},
 			parallelDialer,
 		}
@@ -64,6 +68,7 @@ func NewResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, serve
 		server:        server,
 		queryOptions:  queryOptions,
 		fallbackDelay: fallbackDelay,
+		entryFailover: entryFailoverManager,
 	}
 }
 
@@ -89,6 +94,30 @@ func (d *resolveDialer) initServer() {
 	d.queryOptions.Transport = transport
 }
 
+// dialWithEntryFailover races the resolved server addresses with the entry
+// pool learned for the same provider zone. It reports whether the dial was
+// handled, in which case the caller must return the given result.
+func (d *resolveDialer) dialWithEntryFailover(ctx context.Context, dialer N.Dialer, network string, destination M.Socksaddr, addresses []netip.Addr) (net.Conn, bool, error) {
+	if d.entryFailover == nil || !d.parallel || !destination.IsDomain() || N.NetworkName(network) != N.NetworkTCP {
+		return nil, false, nil
+	}
+	d.entryFailover.Observe(destination.Fqdn, addresses)
+	candidates := d.entryFailover.Candidates(destination.Fqdn, addresses)
+	if len(candidates) < 2 {
+		return nil, false, nil
+	}
+	fallbackDelay := d.entryFailover.FallbackDelay()
+	if fallbackDelay <= 0 {
+		fallbackDelay = d.fallbackDelay
+	}
+	conn, err := dialCandidateRace(ctx, dialer, network, destination, candidates, fallbackDelay, func(address netip.Addr) {
+		d.entryFailover.ReportSuccess(destination.Fqdn, address)
+	}, func(address netip.Addr) {
+		d.entryFailover.ReportFailure(destination.Fqdn, address)
+	})
+	return conn, true, err
+}
+
 func (d *resolveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	err := d.initialize()
 	if err != nil {
@@ -101,6 +130,9 @@ func (d *resolveDialer) DialContext(ctx context.Context, network string, destina
 	addresses, err := d.router.Lookup(ctx, destination.Fqdn, d.queryOptions)
 	if err != nil {
 		return nil, err
+	}
+	if conn, handled, failoverErr := d.dialWithEntryFailover(ctx, d.dialer, network, destination, addresses); handled {
+		return conn, failoverErr
 	}
 	if d.parallel {
 		return N.DialParallel(ctx, d.dialer, network, destination, addresses, addresses[0].Is6(), d.fallbackDelay)
@@ -167,6 +199,9 @@ func (d *resolveParallelNetworkDialer) DialParallelNetwork(ctx context.Context, 
 		if err != nil {
 			return nil, err
 		}
+	}
+	if conn, handled, failoverErr := d.dialWithEntryFailover(ctx, d.dialer, network, destination, destinationAddresses); handled {
+		return conn, failoverErr
 	}
 	if fallbackDelay == 0 {
 		fallbackDelay = d.fallbackDelay

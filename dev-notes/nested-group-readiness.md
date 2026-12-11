@@ -259,3 +259,106 @@ selector 成员保持现状（selector 自身不拨测，key 全靠别人补）�
   （`1.15.0-Mustang.alpha18-test`）；`sing-box check` OK；sudoku 三节点
   （sg/us/de）`generate_204` 均 204，零报错。
 - 备份：`mustang-pre-alpha18`（指向升级前 `ebc1a4dec`）。
+
+## 十六、入口级自动故障切换（entry_failover，2026-12-11）
+
+### 背景
+
+线路的节点分属两个入口族，但每个节点域名只解析出**一个**入口 IP；入口本身会整段不可用
+（实测 `194.77.76.17` 曾连续 2~3 分钟全部超时，同期另一入口正常）。同一节点从两个入口
+接入时**出口 IP 完全相同**，因此可以在入口层做切换而不破坏「固定出口」约束。
+
+### 实现（两个补丁，同一开关）
+
+| 补丁 | 位置 | 作用 |
+|---|---|---|
+| A 同族竞速 | `common/dialer/race.go` + `resolve.go` | 多地址时分段启动（默认 500ms），先通者胜，其余取消并关闭 |
+| B 入口池学习 | `common/entryfailover/` | 从配置里已有节点域名的解析结果自动归纳共享入口，无需任何地址列表 |
+
+自动判定规则（只读配置，不访问外部服务）：
+
+1. 同一末级域（如 `digitaldashcloud.com`）内，某 IP 被 **≥2 个节点域名共用**；
+2. 该域唯一 IP 数 **≤4**。
+
+实测分类：ddc 112 个节点域名 → 2 个共用入口（命中）；mieru 15 域名 13 IP（自动排除）；
+ss01 单域名直接返回 2 个 A 记录（走 A 竞速，不需要池）。
+
+池的刷新：启动时解析全部节点服务器域名（去重），之后每 `refresh_interval`（默认 10 分钟）
+重解析；超过 3 个周期未再出现的地址自动淘汰。服务商换入口 IP 时，节点域名本身会返回新 IP，
+池随之更新。
+
+### 配置
+
+```json
+"route": {
+  "entry_failover": {
+    "enabled": true,
+    "fallback_delay": "500ms",
+    "refresh_interval": "10m"
+  }
+}
+```
+
+默认关闭。关闭时 `enabled=false`，拨号仍走原来的 `DialParallel`/`DialSerial`，行为与上游一致。
+
+### 行为边界
+
+- 只在「出站连接节点服务器地址」这一层生效；用户目标域名、协议、TLS/SNI、UUID、`server_port`、
+  ws Host、DNS 规则、urltest 评分、出口 IP 均不变；
+- 只有候选 ≥2 时才竞速；单入口、UDP、开启 TFO、带 detour 的出站全部走原逻辑；
+- 入口全挂时无法恢复（同一台节点，物理限制）；
+- 与 `connect_retry` 互补：入口层失败后，整条连接仍可按预算重试。
+
+### 实测（路由器真实环境，iptables 仅作用于路由本机到目标入口）
+
+| 场景 | 关闭（原版） | 开启 |
+|---|---|---|
+| 正常 | 3/3 | 3/3（日志：`pinned ... via 118.145.138.157`） |
+| 封 sdwan 入口（RST） | 0/6 | **6/6**（自动切到 cdn，日志 `entry failover`） |
+| 封 cdn 入口（RST） | 000 | 200，出口 IP 不变 |
+| 两个入口全封 | 0/2 | 0/2（预期） |
+
+实现注意：`DefaultDialer` 实现 `ParallelNetworkDialer`，因此 `NewResolveDialer` 返回的是
+`resolveParallelNetworkDialer`，它**重写了 `DialContext`** 并直接调用 `DialParallelNetwork`。
+入口切换的钩子必须同时放在 `DialParallelNetwork` 内，否则对 vless 等常规出站完全不生效
+（本次实现中踩过一次）。
+
+### 文件
+
+- `option/route.go`：`RouteEntryFailoverOptions`
+- `common/entryfailover/entryfailover.go`：池学习、判定、粘性、淘汰
+- `common/dialer/race.go`：分段竞速
+- `common/dialer/resolve.go`：接入点（`DialContext` 与 `DialParallelNetwork`）
+- `box.go`：注册服务、收集种子域名、生命周期
+- `common/entryfailover/entryfailover_test.go`、`common/dialer/race_test.go`
+
+### 误判风险与防护
+
+「同一末级域」是启发式判据，理论上存在误判（例如同一域名下挂了不同产品线、入口按负载均衡
+指向不同出口）。防护分四层：
+
+1. **收紧判定阈值**（默认值）：
+   - 一个入口 IP 必须被 **≥3 个节点域名**共用（`min_shared_domains`，ddc 实际为 90 / 22）；
+   - 该域唯一地址数 **≤4**（`max_zone_addresses`）；
+   - 仅统计 IPv4。
+2. **可选白/黑名单**：`include_zones` / `exclude_zones`（按末级域后缀匹配），发现异常机场时
+   一行排除，不影响其它节点。
+3. **握手失败即降级**：某个入口被选中后，如果完整的出站握手失败，`route/conn.go` 会调用
+   `ReportOutboundFailure`，取消它的「上次成功」标记，下一次优先尝试其它入口，不会一直粘在
+   错误入口上。
+4. **无法自动防护的一条**：如果机场故意让不同入口对应不同出口，客户端无法感知；启用前应
+   用同一节点分别经两个入口连接一次并比较出口 IP（本线路已验一致）。
+
+其余默认行为不变：候选只有 1 个、UDP、TFO、detour 出站都走原逻辑；`enabled=false` 时与上游一致。
+
+```json
+"route": {
+  "entry_failover": {
+    "enabled": true,
+    "fallback_delay": "500ms",
+    "min_shared_domains": 3,
+    "max_zone_addresses": 4,
+    "exclude_zones": []
+  }
+}
+```

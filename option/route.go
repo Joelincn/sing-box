@@ -27,6 +27,35 @@ type RouteOptions struct {
 	DefaultFallbackDelay       badoption.Duration                `json:"default_fallback_delay,omitempty"`
 	DefaultHTTPClient          string                            `json:"default_http_client,omitempty"`
 	DefaultDomainMatchStrategy DomainMatchStrategy               `json:"default_domain_match_strategy,omitempty"`
+	ConnectRetry               *RouteConnectRetryOptions         `json:"connect_retry,omitempty" schema:"omit"`
+	EntryFailover              *RouteEntryFailoverOptions        `json:"entry_failover,omitempty" schema:"omit"`
+}
+
+// RouteEntryFailoverOptions enables transparent failover between multiple
+// entry servers of the same provider. Candidate entries are learned from the
+// domains already present in the configuration, so no manual address list is
+// required. When a server domain only has one usable address, the original
+// dial path is used unchanged.
+type RouteEntryFailoverOptions struct {
+	Enabled          bool                       `json:"enabled,omitempty"`
+	FallbackDelay    badoption.Duration         `json:"fallback_delay,omitempty"`
+	RefreshInterval  badoption.Duration         `json:"refresh_interval,omitempty"`
+	MaxCandidates    int                        `json:"max_candidates,omitempty"`
+	MinSharedDomains int                        `json:"min_shared_domains,omitempty"`
+	MaxZoneAddresses int                        `json:"max_zone_addresses,omitempty"`
+	IncludeZones     badoption.Listable[string] `json:"include_zones,omitempty"`
+	ExcludeZones     badoption.Listable[string] `json:"exclude_zones,omitempty"`
+}
+
+// RouteConnectRetryOptions enables transparent retries of a failed TCP dial
+// (including the outbound handshake) before the failure is reported to the
+// application. The retry keeps the same outbound, so the egress address never
+// changes, and it only applies before any payload is exchanged.
+type RouteConnectRetryOptions struct {
+	Enabled     bool                                   `json:"enabled,omitempty"`
+	MaxAttempts int                                    `json:"max_attempts,omitempty"`
+	Delays      badoption.Listable[badoption.Duration] `json:"delays,omitempty"`
+	Budget      badoption.Duration                     `json:"budget,omitempty"`
 }
 
 func (o RouteOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
