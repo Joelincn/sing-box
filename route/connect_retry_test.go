@@ -35,7 +35,7 @@ func (d *flakyDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 func newTestConnectionManager(policy ConnectRetryPolicy) *ConnectionManager {
 	return &ConnectionManager{
 		logger:       logger.NOP(),
-		connectRetry: policy.normalized(),
+		connectRetry: policy.Normalized(),
 	}
 }
 
