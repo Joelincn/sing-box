@@ -79,6 +79,7 @@ type Manager struct {
 	zones    map[string]*zoneInfo
 	lastGood map[string]netip.Addr
 	lastLog  map[string]logRecord
+	pending  map[adapter.ConnectAttemptToken]pendingDial
 }
 
 type zoneInfo struct {
@@ -100,6 +101,16 @@ type logRecord struct {
 	address netip.Addr
 	at      time.Time
 }
+
+// pendingDial is an entry that won the TCP race for a logical connection. It
+// is pinned only after the complete outbound handshake succeeds.
+type pendingDial struct {
+	domain  string
+	address netip.Addr
+	at      time.Time
+}
+
+const pendingDialTTL = time.Minute
 
 func normalizePolicy(policy Policy) Policy {
 	if policy.FallbackDelay <= 0 {
@@ -162,6 +173,7 @@ func New(ctx context.Context, logger logger.Logger, policy Policy, seeds []strin
 		zones:            make(map[string]*zoneInfo),
 		lastGood:         make(map[string]netip.Addr),
 		lastLog:          make(map[string]logRecord),
+		pending:          make(map[adapter.ConnectAttemptToken]pendingDial),
 	}
 }
 
@@ -320,6 +332,57 @@ func (m *Manager) Candidates(domain string, resolved []netip.Addr) []netip.Addr 
 		candidates = candidates[:m.maxCandidates]
 	}
 	return candidates
+}
+
+// RecordDial remembers the entry that won the TCP race for one logical
+// connection. It only becomes the preferred entry after Confirm, so a shared
+// pool entry that accepts TCP but fails the outbound handshake is never
+// pinned by a probe or a failed connection.
+func (m *Manager) RecordDial(token adapter.ConnectAttemptToken, domain string, address netip.Addr) {
+	if m == nil {
+		return
+	}
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	if domain == "" || !address.IsValid() {
+		return
+	}
+	now := time.Now()
+	m.access.Lock()
+	m.pending[token] = pendingDial{domain: domain, address: address.Unmap(), at: now}
+	for key, value := range m.pending {
+		if now.Sub(value.at) > pendingDialTTL {
+			delete(m.pending, key)
+		}
+	}
+	m.access.Unlock()
+}
+
+// Confirm pins the entry recorded for a logical connection, after its
+// complete outbound handshake succeeded.
+func (m *Manager) Confirm(token adapter.ConnectAttemptToken) {
+	if m == nil {
+		return
+	}
+	m.access.Lock()
+	record, loaded := m.pending[token]
+	if loaded {
+		delete(m.pending, token)
+	}
+	m.access.Unlock()
+	if !loaded {
+		return
+	}
+	m.ReportSuccess(record.domain, record.address)
+}
+
+// Discard drops the pending entry of a connection that failed.
+func (m *Manager) Discard(token adapter.ConnectAttemptToken) {
+	if m == nil {
+		return
+	}
+	m.access.Lock()
+	delete(m.pending, token)
+	m.access.Unlock()
 }
 
 // ReportSuccess pins the entry that completed the dial for this domain.
