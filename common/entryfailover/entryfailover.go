@@ -35,7 +35,7 @@ const (
 	// DefaultMaxCandidates caps the number of raced entry candidates.
 	DefaultMaxCandidates = 4
 
-	defaultMaxZoneAddresses = 4
+	defaultMaxZoneAddresses = 8
 	defaultMinSharedDomains = 3
 	minSharedAddresses      = 2
 	seedConcurrency         = 8
