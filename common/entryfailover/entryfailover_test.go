@@ -77,12 +77,9 @@ func TestPerNodeAddressesAreNotPooled(t *testing.T) {
 
 func TestLargeZoneIsNotPooled(t *testing.T) {
 	manager := newTestManager(t)
-	addresses := []netip.Addr{
-		netip.AddrFrom4([4]byte{10, 0, 0, 1}),
-		netip.AddrFrom4([4]byte{10, 0, 0, 2}),
-		netip.AddrFrom4([4]byte{10, 0, 0, 3}),
-		netip.AddrFrom4([4]byte{10, 0, 0, 4}),
-		netip.AddrFrom4([4]byte{10, 0, 0, 5}),
+	addresses := make([]netip.Addr, 0, 9)
+	for index := 1; index <= 9; index++ {
+		addresses = append(addresses, netip.AddrFrom4([4]byte{10, 0, 0, byte(index)}))
 	}
 	for _, address := range addresses {
 		manager.Observe("a.example.com", []netip.Addr{address})
@@ -195,5 +192,27 @@ func TestExcludeZones(t *testing.T) {
 	candidates := manager.Candidates("a.sdwan.digitaldashcloud.com", []netip.Addr{primary})
 	if len(candidates) != 1 {
 		t.Fatalf("excluded zone must not be pooled, got %v", candidates)
+	}
+}
+
+// Providers rotate entry addresses; the freshest shared entries must be tried
+// first so a stale address only costs one staggered attempt.
+func TestSharedEntriesPreferredByRecency(t *testing.T) {
+	manager := newTestManager(t)
+	older := mustAddress(t, "10.0.0.1")
+	newer := mustAddress(t, "10.0.0.2")
+	for _, suffix := range []string{"a", "b", "c"} {
+		manager.Observe(suffix+".sdwan.example.com", []netip.Addr{older})
+	}
+	time.Sleep(5 * time.Millisecond)
+	for _, suffix := range []string{"a", "b", "c"} {
+		manager.Observe(suffix+".cdn.example.com", []netip.Addr{newer})
+	}
+	candidates := manager.Candidates("a.sdwan.example.com", nil)
+	if len(candidates) < 2 {
+		t.Fatalf("expected shared candidates, got %v", candidates)
+	}
+	if candidates[0] != newer {
+		t.Fatalf("expected freshest entry first, got %v", candidates)
 	}
 }

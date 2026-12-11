@@ -91,6 +91,11 @@ type addressInfo struct {
 	lastSeen time.Time
 }
 
+type sharedEntry struct {
+	address  netip.Addr
+	lastSeen time.Time
+}
+
 type logRecord struct {
 	address netip.Addr
 	at      time.Time
@@ -276,11 +281,11 @@ func (m *Manager) Candidates(domain string, resolved []netip.Addr) []netip.Addr 
 	}
 	m.access.RLock()
 	info, loaded := m.zones[zone]
-	var shared []netip.Addr
+	var shared []sharedEntry
 	if loaded && len(info.addresses) > 0 && len(info.addresses) <= m.maxZoneAddresses {
 		for address, stat := range info.addresses {
 			if len(stat.domains) >= m.minSharedDomains {
-				shared = append(shared, address)
+				shared = append(shared, sharedEntry{address: address, lastSeen: stat.lastSeen})
 			}
 		}
 	}
@@ -289,11 +294,16 @@ func (m *Manager) Candidates(domain string, resolved []netip.Addr) []netip.Addr 
 	if len(shared) < minSharedAddresses {
 		return ordered
 	}
-	slices.SortFunc(shared, func(a, b netip.Addr) int {
-		return a.Compare(b)
+	// Providers may rotate entry addresses; try the most recently observed
+	// ones first so a stale address costs at most one staggered attempt.
+	slices.SortFunc(shared, func(a, b sharedEntry) int {
+		if !a.lastSeen.Equal(b.lastSeen) {
+			return b.lastSeen.Compare(a.lastSeen)
+		}
+		return a.address.Compare(b.address)
 	})
 	candidates := make([]netip.Addr, 0, len(ordered)+len(shared))
-	if hasLastGood && (slices.Contains(ordered, lastGood) || slices.Contains(shared, lastGood)) {
+	if hasLastGood && (slices.Contains(ordered, lastGood) || containsShared(shared, lastGood)) {
 		candidates = append(candidates, lastGood)
 	}
 	for _, address := range ordered {
@@ -301,9 +311,9 @@ func (m *Manager) Candidates(domain string, resolved []netip.Addr) []netip.Addr 
 			candidates = append(candidates, address)
 		}
 	}
-	for _, address := range shared {
-		if !slices.Contains(candidates, address) {
-			candidates = append(candidates, address)
+	for _, entry := range shared {
+		if !slices.Contains(candidates, entry.address) {
+			candidates = append(candidates, entry.address)
 		}
 	}
 	if len(candidates) > m.maxCandidates {
@@ -418,6 +428,15 @@ func dedupeAddresses(addresses []netip.Addr) []netip.Addr {
 		}
 	}
 	return result
+}
+
+func containsShared(shared []sharedEntry, address netip.Addr) bool {
+	for _, entry := range shared {
+		if entry.address == address {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) zoneAllowed(zone string) bool {
