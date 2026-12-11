@@ -17,11 +17,13 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/entryfailover"
 	"github.com/sagernet/sing-box/common/sniff"
 	"github.com/sagernet/sing-box/common/tlsfragment"
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
+	R "github.com/sagernet/sing-box/route/rule"
 	snell "github.com/sagernet/sing-snell"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
@@ -38,17 +40,64 @@ import (
 
 var _ adapter.ConnectionManager = (*ConnectionManager)(nil)
 
+// ConnectRetryPolicy configures transparent retries of a failed TCP dial.
+type ConnectRetryPolicy struct {
+	Enabled     bool
+	MaxAttempts int
+	Delays      []time.Duration
+	Budget      time.Duration
+}
+
+const (
+	defaultConnectRetryMaxAttempts = 4
+	defaultConnectRetryBudget      = 20 * time.Second
+)
+
+var defaultConnectRetryDelays = []time.Duration{0, time.Second, 2 * time.Second, 3 * time.Second}
+
+func (p ConnectRetryPolicy) normalized() ConnectRetryPolicy {
+	if p.MaxAttempts <= 0 {
+		p.MaxAttempts = defaultConnectRetryMaxAttempts
+	}
+	if len(p.Delays) == 0 {
+		p.Delays = defaultConnectRetryDelays
+	}
+	if p.Budget <= 0 {
+		p.Budget = defaultConnectRetryBudget
+	}
+	return p
+}
+
+func (p ConnectRetryPolicy) delayFor(attempt int) time.Duration {
+	if attempt <= 0 {
+		return 0
+	}
+	idx := attempt - 1
+	if idx >= len(p.Delays) {
+		idx = len(p.Delays) - 1
+	}
+	return p.Delays[idx]
+}
+
 type ConnectionManager struct {
 	logger         logger.ContextLogger
 	urlTestHistory *urltest.HistoryStorage
+	connectRetry   ConnectRetryPolicy
+	entryFailover  *entryfailover.Manager
 	access         sync.Mutex
 	connections    list.List[io.Closer]
 }
 
-func NewConnectionManager(ctx context.Context, logger logger.ContextLogger) *ConnectionManager {
+func NewConnectionManager(ctx context.Context, logger logger.ContextLogger, connectRetry ...ConnectRetryPolicy) *ConnectionManager {
+	var policy ConnectRetryPolicy
+	if len(connectRetry) > 0 {
+		policy = connectRetry[0]
+	}
 	return &ConnectionManager{
 		logger:         logger,
 		urlTestHistory: service.PtrFromContext[urltest.HistoryStorage](ctx),
+		connectRetry:   policy.normalized(),
+		entryFailover:  service.FromContext[*entryfailover.Manager](ctx),
 	}
 }
 
@@ -145,23 +194,7 @@ func notifyConnectionFailure(ctx context.Context, chain []adapter.Outbound, err 
 
 func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
-	var (
-		remoteConn net.Conn
-		err        error
-		observer   dialFailureObserver
-	)
-	if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
-		remoteConn, err = parallelDialer.DialParallelNetwork(ctx, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.FallbackDelay)
-	} else if len(metadata.DestinationAddresses) > 0 {
-		if parallelDialer, isParallel := this.(N.ParallelDialer); isParallel {
-			remoteConn, err = parallelDialer.DialParallel(ctx, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
-		} else {
-			observer.Dialer = this
-			remoteConn, err = N.DialSerial(ctx, &observer, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
-		}
-	} else {
-		remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
-	}
+	remoteConn, observedFailure, err := m.dialTCPWithRetry(ctx, this, &metadata)
 	if err != nil {
 		var remoteString string
 		if len(metadata.DestinationAddresses) > 0 {
@@ -173,7 +206,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 			dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 		}
-		notifyConnectionFailure(ctx, metadata.OutboundChain, err, observer.failed.Load())
+		notifyConnectionFailure(ctx, metadata.OutboundChain, err, observedFailure)
 		err = E.Cause(err, "open connection to ", remoteString, dialerString)
 		m.deleteURLTestHistory(metadata.OutboundChain, err)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -873,3 +906,98 @@ var (
 	_ tun.SpliceSocket = (*trackedConn)(nil)
 	_ tun.SpliceSocket = (*trackedPacketConn)(nil)
 )
+
+// dialTCPOnce performs a single dial attempt (including the outbound handshake).
+func (m *ConnectionManager) dialTCPOnce(ctx context.Context, this N.Dialer, metadata *adapter.InboundContext) (net.Conn, bool, error) {
+	var observer dialFailureObserver
+	dial := func() (net.Conn, error) {
+		if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
+			return parallelDialer.DialParallelNetwork(ctx, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.FallbackDelay)
+		} else if len(metadata.DestinationAddresses) > 0 {
+			if parallelDialer, isParallel := this.(N.ParallelDialer); isParallel {
+				return parallelDialer.DialParallel(ctx, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
+			}
+			observer.Dialer = this
+			return N.DialSerial(ctx, &observer, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
+		}
+		return this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
+	}
+	conn, err := dial()
+	if err != nil {
+		m.entryFailover.ReportOutboundFailure(metadata.Outbound)
+	}
+	return conn, observer.failed.Load(), err
+}
+
+// dialTCPWithRetry retries a failed dial on the same outbound, so the egress
+// address never changes. The client connection is still untouched at this
+// point, so retries are invisible to the application.
+func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer, metadata *adapter.InboundContext) (net.Conn, bool, error) {
+	conn, observed, err := m.dialTCPOnce(ctx, this, metadata)
+	if err == nil || !m.connectRetry.Enabled {
+		return conn, observed, err
+	}
+	policy := m.connectRetry
+	start := time.Now()
+	for attempt := 1; attempt < policy.MaxAttempts; attempt++ {
+		if !connectRetryable(ctx, err) {
+			break
+		}
+		delay := policy.delayFor(attempt)
+		if time.Since(start)+delay >= policy.Budget {
+			m.logger.DebugContext(ctx, "connect retry budget exhausted after ", attempt, " attempt(s): ", err)
+			break
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, observed, err
+			case <-timer.C:
+			}
+		}
+		m.logger.DebugContext(ctx, "retry connect to ", metadata.Destination, " attempt ", attempt+1, "/", policy.MaxAttempts, ": ", err)
+		var attemptObserved bool
+		conn, attemptObserved, err = m.dialTCPOnce(ctx, this, metadata)
+		observed = observed || attemptObserved
+		if err == nil {
+			m.logger.DebugContext(ctx, "connect retry to ", metadata.Destination, " succeeded on attempt ", attempt+1)
+			return conn, observed, nil
+		}
+	}
+	return nil, observed, err
+}
+
+// connectRetryable reports whether a dial error is worth retrying.
+func connectRetryable(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		// The caller (application) gave up; do not keep retrying.
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	// Note: per-attempt dial timeouts (i/o timeout) are retryable; only the
+	// caller's own context cancellation stops the loop above.
+	if R.IsRejected(err) {
+		return false
+	}
+	message := err.Error()
+	for _, fatal := range []string{
+		"outbound not found",
+		"not resolved",
+		"invalid address",
+		"unsupported",
+		"no available outbound",
+		"missing fakeip record",
+	} {
+		if strings.Contains(message, fatal) {
+			return false
+		}
+	}
+	return true
+}
