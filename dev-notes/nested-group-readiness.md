@@ -236,3 +236,26 @@ selector 成员保持现状（selector 自身不拨测，key 全靠别人补）�
   （`1.15.0-Mustang.alpha17-test`）；`sing-box check` OK；sudoku 三节点
   （sg/us/de）`generate_204` 均 204，零报错。
 - 备份：`mustang-pre-alpha17`（指向升级前 `07f2e2902`）。
+
+## 十五、alpha.18 基线升级（2026-12-11）
+
+- 新基线：`upstream/reF1nd-testing@3db891767`（= `v1.15.0-alpha.18-reF1nd`，分支 tip）。
+- 内容增量（相对 `72b095a49`）：128 文件、+9221/−1830，主要是
+  wireguard on-demand endpoint 的挂起/租约逻辑、MASQUE 预留 IP 相关调整，
+  以及 `sing-quic` / `sing-usbip` / `sing-tun` 新快照。
+- 补丁 transplant：`git rebase --onto v1.15.0-alpha.18-reF1nd 72b095a49 mustang`，
+  15 个提交**零冲突**。
+- 额外协议版本核查（本次新增的检查项）：
+  - **mieru**：上游最新即 `v3.40.0`（2026-11-23），当前已是该版本，无需更新。
+  - **sudoku**：与 Mihomo `Meta` 分支当前源码逐文件比对，wire 层无变化
+    （`kip.go` / `session_keys.go` / `crypto/record_conn.go` / `obfs/sudoku/*` /
+    `ws_auth.go` / early-data 常量 `ed`+`X-Sudoku-Early` / `applyWSHeaders` 全部一致）；
+    剩余差异仅为我们不移植的服务端握手、`multiplex/`、`replay.go` 及
+    `common/pool` 相关改写。**不需要同步**。
+- 构建踩坑：`GOPROXY=off` 下缺 `sing-quic`/`sing-usbip` 新快照导致测试与打包失败；
+  用 `GOPROXY=direct GOSUMDB=off go mod download github.com/sagernet/sing-quic
+  github.com/sagernet/sing-usbip`（注意是 `replace` 后的规范模块名）补齐后恢复。
+- 验证：`go test ./transport/sudoku/... ./dns/...` 全绿；三平台构建通过
+  （`1.15.0-Mustang.alpha18-test`）；`sing-box check` OK；sudoku 三节点
+  （sg/us/de）`generate_204` 均 204，零报错。
+- 备份：`mustang-pre-alpha18`（指向升级前 `ebc1a4dec`）。
