@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-anytls"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/connectretry"
+	"github.com/sagernet/sing-box/common/entryfailover"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-mux"
 	"github.com/sagernet/sing-snell"
@@ -124,8 +125,16 @@ func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error) 
 		}
 		return attemptErr
 	})
+	token, _ := adapter.ConnectAttemptTokenFromContext(ctx)
+	entryFailover := service.FromContext[*entryfailover.Manager](ctx)
 	if err != nil {
+		if entryFailover != nil {
+			entryFailover.Discard(token)
+		}
 		return 0, err
+	}
+	if entryFailover != nil {
+		entryFailover.Confirm(token)
 	}
 	return result, nil
 }
