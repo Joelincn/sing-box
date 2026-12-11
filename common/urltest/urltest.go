@@ -12,6 +12,7 @@ import (
 
 	"github.com/sagernet/sing-anytls"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/connectretry"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-mux"
 	"github.com/sagernet/sing-snell"
@@ -20,6 +21,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/common/observable"
+	"github.com/sagernet/sing/service"
 )
 
 type unifiedDelayKey struct{}
@@ -107,6 +109,28 @@ func (s *HistoryStorage) Close() error {
 }
 
 func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error) {
+	policy := service.FromContext[connectretry.Policy](ctx)
+	if !policy.Enabled {
+		return urlTestWithWarmup(ctx, link, detour)
+	}
+	// One probe is one logical connection: retries share a token so the
+	// circuit breaker and the forced URL test count it once.
+	ctx = adapter.WithConnectAttemptToken(ctx, adapter.NewConnectAttemptToken())
+	var result uint16
+	err := connectretry.Do(ctx, policy, func(attemptCtx context.Context) error {
+		delay, attemptErr := urlTestWithWarmup(attemptCtx, link, detour)
+		if attemptErr == nil {
+			result = delay
+		}
+		return attemptErr
+	})
+	if err != nil {
+		return 0, err
+	}
+	return result, nil
+}
+
+func urlTestWithWarmup(ctx context.Context, link string, detour N.Dialer) (uint16, error) {
 	if holder, ok := common.Cast[adapter.OnDemandActivityHolder](detour); ok {
 		release, err := holder.AcquireOnDemandActivity(ctx)
 		if err != nil {

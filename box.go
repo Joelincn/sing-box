@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/provider"
 	boxService "github.com/sagernet/sing-box/adapter/service"
 	"github.com/sagernet/sing-box/common/certificate"
+	"github.com/sagernet/sing-box/common/connectretry"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/entryfailover"
 	"github.com/sagernet/sing-box/common/httpclient"
@@ -255,8 +256,10 @@ func New(options Options) (instance *Box, err error) {
 	}
 	service.MustRegister[adapter.DNSRouter](ctx, dnsRouter)
 	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
-	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"), routeConnectRetryPolicy(routeOptions.ConnectRetry))
+	connectRetryPolicy := routeConnectRetryPolicy(routeOptions.ConnectRetry)
+	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"), connectRetryPolicy)
 	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
+	service.MustRegister[connectretry.Policy](ctx, connectRetryPolicy)
 	if entryFailoverOptions := routeOptions.EntryFailover; entryFailoverOptions != nil && entryFailoverOptions.Enabled {
 		var (
 			seedQueryOptions adapter.DNSQueryOptions
