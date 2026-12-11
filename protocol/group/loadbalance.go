@@ -387,11 +387,12 @@ func (s *LoadBalance) DialContext(ctx context.Context, network string, destinati
 		}
 		return wrapped, nil
 	}
-	if isDirectLeafForHealth(outbound) {
+	count, notify := s.group.accountFailure(ctx, RealTag(outbound, network))
+	if count && isDirectLeafForHealth(outbound) {
 		s.group.recordFailure(RealTag(outbound, network), err)
 	}
 	s.logger.ErrorContext(ctx, err)
-	if adapter.ShouldNotifyConnectionFailure(ctx, err) {
+	if notify && adapter.ShouldNotifyConnectionFailure(ctx, err) {
 		s.OnConnectionFailure(ctx)
 	}
 	return nil, err
@@ -417,11 +418,12 @@ func (s *LoadBalance) ListenPacket(ctx context.Context, destination M.Socksaddr)
 		}
 		return wrapped, nil
 	}
-	if isDirectLeafForHealth(outbound) {
+	count, notify := s.group.accountFailure(ctx, RealTag(outbound, N.NetworkUDP))
+	if count && isDirectLeafForHealth(outbound) {
 		s.group.recordFailure(RealTag(outbound, N.NetworkUDP), err)
 	}
 	s.logger.ErrorContext(ctx, err)
-	if adapter.ShouldNotifyConnectionFailure(ctx, err) {
+	if notify && adapter.ShouldNotifyConnectionFailure(ctx, err) {
 		s.OnConnectionFailure(ctx)
 	}
 	return nil, err
@@ -514,7 +516,15 @@ type LoadBalanceGroup struct {
 	healthAccess     sync.Mutex
 	failures         map[string]int
 	excluded         map[string]bool
-	windowStart      time.Time
+	// failureTokens dedupes circuit-breaker counting per logical connection:
+	// transparent connect retries reuse one token, so a node that fails several
+	// attempts of the same connection is counted once.
+	failureTokens map[string]adapter.ConnectAttemptToken
+	// notifyToken dedupes the forced URL test triggered by a connection
+	// failure, so retries do not spawn one test wave per attempt.
+	notifyToken  adapter.ConnectAttemptToken
+	notifyLoaded bool
+	windowStart  time.Time
 
 	interruptExistConns bool
 	interruptExcluder   *interruptExcluder
@@ -558,6 +568,7 @@ func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundMa
 		excludeThreshold: excludeThreshold,
 		failures:         make(map[string]int),
 		excluded:         make(map[string]bool),
+		failureTokens:    make(map[string]adapter.ConnectAttemptToken),
 		windowStart:      time.Now(),
 
 		interruptExistConns: interruptExistConns,
@@ -931,6 +942,32 @@ func (g *LoadBalanceGroup) isAvailable(proxy adapter.Outbound, network string) b
 		return true
 	}
 	return !g.isExcluded(RealTag(proxy, network))
+}
+
+// accountFailure decides whether this failure should be counted for tag and
+// whether it should trigger the forced URL test. Both decisions are deduped per
+// logical connection token so transparent retries do not multiply accounting.
+func (g *LoadBalanceGroup) accountFailure(ctx context.Context, tag string) (count bool, notify bool) {
+	token, loaded := adapter.ConnectAttemptTokenFromContext(ctx)
+	if !loaded {
+		return true, true
+	}
+	g.healthAccess.Lock()
+	defer g.healthAccess.Unlock()
+	count = true
+	notify = true
+	if previous, seen := g.failureTokens[tag]; seen && previous == token {
+		count = false
+	} else {
+		g.failureTokens[tag] = token
+	}
+	if g.notifyLoaded && g.notifyToken == token {
+		notify = false
+	} else {
+		g.notifyToken = token
+		g.notifyLoaded = true
+	}
+	return count, notify
 }
 
 func (g *LoadBalanceGroup) recordFailure(tag string, err error) {
