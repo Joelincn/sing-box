@@ -456,15 +456,15 @@ type LoadBalanceGroup struct {
 	healthAccess     sync.Mutex
 	failures         map[string]int
 	excluded         map[string]bool
-	// failureTokens dedupes circuit-breaker counting per logical connection:
-	// transparent connect retries reuse one token, so a node that fails several
-	// attempts of the same connection is counted once.
-	failureTokens map[string]adapter.ConnectAttemptToken
-	// notifyToken dedupes the forced URL test triggered by a connection
+	// failureTokenMax stores the newest connect token already counted for a
+	// tag. Tokens increase monotonically per process, so every retry of an
+	// already counted connection compares lower and is ignored, even when
+	// several connections to the same node are failing concurrently.
+	failureTokenMax map[string]adapter.ConnectAttemptToken
+	// notifyTokenMax dedupes the forced URL test triggered by a connection
 	// failure, so retries do not spawn one test wave per attempt.
-	notifyToken  adapter.ConnectAttemptToken
-	notifyLoaded bool
-	windowStart  time.Time
+	notifyTokenMax adapter.ConnectAttemptToken
+	windowStart    time.Time
 
 	interruptExistConns bool
 	interruptExcluder   *interruptExcluder
@@ -508,7 +508,7 @@ func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundMa
 		excludeThreshold: excludeThreshold,
 		failures:         make(map[string]int),
 		excluded:         make(map[string]bool),
-		failureTokens:    make(map[string]adapter.ConnectAttemptToken),
+		failureTokenMax:  make(map[string]adapter.ConnectAttemptToken),
 		windowStart:      time.Now(),
 
 		interruptExistConns: interruptExistConns,
@@ -890,18 +890,13 @@ func (g *LoadBalanceGroup) accountFailure(ctx context.Context, tag string) (coun
 	}
 	g.healthAccess.Lock()
 	defer g.healthAccess.Unlock()
-	count = true
-	notify = true
-	if previous, seen := g.failureTokens[tag]; seen && previous == token {
-		count = false
-	} else {
-		g.failureTokens[tag] = token
+	count = g.failureTokenMax[tag] < token
+	if count {
+		g.failureTokenMax[tag] = token
 	}
-	if g.notifyLoaded && g.notifyToken == token {
-		notify = false
-	} else {
-		g.notifyToken = token
-		g.notifyLoaded = true
+	notify = g.notifyTokenMax < token
+	if notify {
+		g.notifyTokenMax = token
 	}
 	return count, notify
 }
