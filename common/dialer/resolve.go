@@ -111,7 +111,11 @@ func (d *resolveDialer) dialWithEntryFailover(ctx context.Context, dialer N.Dial
 		fallbackDelay = d.fallbackDelay
 	}
 	conn, err := dialCandidateRace(ctx, dialer, network, destination, candidates, fallbackDelay, func(address netip.Addr) {
-		d.entryFailover.ReportSuccess(destination.Fqdn, address)
+		if token, loaded := adapter.ConnectAttemptTokenFromContext(ctx); loaded {
+			d.entryFailover.RecordDial(token, destination.Fqdn, address)
+		} else {
+			d.entryFailover.ReportSuccess(destination.Fqdn, address)
+		}
 	}, func(address netip.Addr) {
 		d.entryFailover.ReportFailure(destination.Fqdn, address)
 	})
