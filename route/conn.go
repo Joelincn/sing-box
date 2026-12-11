@@ -887,11 +887,24 @@ func (m *ConnectionManager) dialTCPOnce(ctx context.Context, this N.Dialer, meta
 // application. Retries stay on the outbound chosen by the route decision; a
 // load-balance outbound may still pick another member per attempt.
 func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer, metadata *adapter.InboundContext) (conn net.Conn, observed bool, err error) {
-	// Demote the remembered entry once per logical connection, after every
-	// retry has been exhausted. Reporting per attempt would penalize the same
-	// failure repeatedly.
+	// The pinned entry is confirmed only after the complete outbound handshake
+	// succeeded, and demoted once per logical connection after every retry has
+	// been exhausted. Reporting per attempt would penalize the same failure
+	// repeatedly.
 	defer func() {
-		if err != nil && ctx.Err() == nil {
+		token, hasToken := adapter.ConnectAttemptTokenFromContext(ctx)
+		if !hasToken {
+			if err != nil && ctx.Err() == nil {
+				m.entryFailover.ReportOutboundFailure(metadata.Outbound)
+			}
+			return
+		}
+		if err == nil {
+			m.entryFailover.Confirm(token)
+			return
+		}
+		m.entryFailover.Discard(token)
+		if ctx.Err() == nil {
 			m.entryFailover.ReportOutboundFailure(metadata.Outbound)
 		}
 	}()

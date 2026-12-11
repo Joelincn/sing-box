@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/sagernet/sing-box/adapter"
 )
 
 func newTestManager(t *testing.T, seeds ...string) *Manager {
@@ -214,5 +216,46 @@ func TestSharedEntriesPreferredByRecency(t *testing.T) {
 	}
 	if candidates[0] != newer {
 		t.Fatalf("expected freshest entry first, got %v", candidates)
+	}
+}
+
+func TestEntryIsPinnedOnlyAfterConfirm(t *testing.T) {
+	manager := newTestManager(t)
+	primary := mustAddress(t, "118.145.138.157")
+	secondary := mustAddress(t, "194.77.76.17")
+	for _, suffix := range []string{"a", "b", "c"} {
+		manager.Observe(suffix+".sdwan.digitaldashcloud.com", []netip.Addr{primary})
+	}
+	for _, suffix := range []string{"a", "b", "c"} {
+		manager.Observe(suffix+".cdn.digitaldashcloud.com", []netip.Addr{secondary})
+	}
+	domain := "a.sdwan.digitaldashcloud.com"
+	token := adapter.ConnectAttemptToken(42)
+	manager.RecordDial(token, domain, secondary)
+	if candidates := manager.Candidates(domain, []netip.Addr{primary}); candidates[0] == secondary {
+		t.Fatalf("entry must not be pinned before Confirm: %v", candidates)
+	}
+	manager.Confirm(token)
+	if candidates := manager.Candidates(domain, []netip.Addr{primary}); candidates[0] != secondary {
+		t.Fatalf("entry should be pinned after Confirm: %v", candidates)
+	}
+}
+
+func TestDiscardDoesNotPin(t *testing.T) {
+	manager := newTestManager(t)
+	primary := mustAddress(t, "118.145.138.157")
+	secondary := mustAddress(t, "194.77.76.17")
+	for _, suffix := range []string{"a", "b", "c"} {
+		manager.Observe(suffix+".sdwan.digitaldashcloud.com", []netip.Addr{primary})
+	}
+	for _, suffix := range []string{"a", "b", "c"} {
+		manager.Observe(suffix+".cdn.digitaldashcloud.com", []netip.Addr{secondary})
+	}
+	domain := "a.sdwan.digitaldashcloud.com"
+	token := adapter.ConnectAttemptToken(7)
+	manager.RecordDial(token, domain, secondary)
+	manager.Discard(token)
+	if candidates := manager.Candidates(domain, []netip.Addr{primary}); candidates[0] != primary {
+		t.Fatalf("discarded entry must not be pinned: %v", candidates)
 	}
 }
