@@ -49,7 +49,10 @@ type ConnectRetryPolicy struct {
 
 const (
 	defaultConnectRetryMaxAttempts = 4
-	defaultConnectRetryBudget      = 20 * time.Second
+	// Keep the retry budget close to a single dial timeout so a slow node
+	// cannot multiply total connect latency. Fast failures (refused, handshake
+	// rejected) still get all attempts; timeout failures get about two.
+	defaultConnectRetryBudget = 10 * time.Second
 )
 
 var defaultConnectRetryDelays = []time.Duration{0, time.Second, 2 * time.Second, 3 * time.Second}
@@ -85,6 +88,7 @@ type ConnectionManager struct {
 	entryFailover  *entryfailover.Manager
 	access         sync.Mutex
 	connections    list.List[io.Closer]
+	connectToken   atomic.Uint64
 }
 
 func NewConnectionManager(ctx context.Context, logger logger.ContextLogger, connectRetry ...ConnectRetryPolicy) *ConnectionManager {
@@ -193,6 +197,10 @@ func notifyConnectionFailure(ctx context.Context, chain []adapter.Outbound, err 
 
 func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
+	// Every transparent retry of this connection shares the token, so failure
+	// accounting downstream (load-balance circuit breaker, URL test trigger)
+	// counts one logical failure instead of one per attempt.
+	ctx = adapter.WithConnectAttemptToken(ctx, adapter.ConnectAttemptToken(m.connectToken.Add(1)))
 	remoteConn, observedFailure, err := m.dialTCPWithRetry(ctx, this, &metadata)
 	if err != nil {
 		var remoteString string
@@ -706,17 +714,22 @@ func (m *ConnectionManager) dialTCPOnce(ctx context.Context, this N.Dialer, meta
 		return this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
 	}
 	conn, err := dial()
-	if err != nil {
-		m.entryFailover.ReportOutboundFailure(metadata.Outbound)
-	}
 	return conn, observer.failed.Load(), err
 }
 
-// dialTCPWithRetry retries a failed dial on the same outbound, so the egress
-// address never changes. The client connection is still untouched at this
-// point, so retries are invisible to the application.
-func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer, metadata *adapter.InboundContext) (net.Conn, bool, error) {
-	conn, observed, err := m.dialTCPOnce(ctx, this, metadata)
+// dialTCPWithRetry retries a failed dial before the failure is reported to the
+// application. Retries stay on the outbound chosen by the route decision; a
+// load-balance outbound may still pick another member per attempt.
+func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer, metadata *adapter.InboundContext) (conn net.Conn, observed bool, err error) {
+	// Demote the remembered entry once per logical connection, after every
+	// retry has been exhausted. Reporting per attempt would penalize the same
+	// failure repeatedly.
+	defer func() {
+		if err != nil && ctx.Err() == nil {
+			m.entryFailover.ReportOutboundFailure(metadata.Outbound)
+		}
+	}()
+	conn, observed, err = m.dialTCPOnce(ctx, this, metadata)
 	if err == nil || !m.connectRetry.Enabled {
 		return conn, observed, err
 	}

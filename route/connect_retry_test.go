@@ -136,3 +136,56 @@ func (d *slowDialer) DialContext(ctx context.Context, network string, destinatio
 func (d *slowDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return nil, errors.New("not implemented")
 }
+
+// tokenDialer records the connect attempt token seen by every attempt.
+type tokenDialer struct {
+	failures int
+	attempts int
+	tokens   []adapter.ConnectAttemptToken
+	loaded   []bool
+}
+
+func (d *tokenDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	d.attempts++
+	token, loaded := adapter.ConnectAttemptTokenFromContext(ctx)
+	d.tokens = append(d.tokens, token)
+	d.loaded = append(d.loaded, loaded)
+	if d.attempts <= d.failures {
+		return nil, errors.New("simulated handshake reset")
+	}
+	client, server := net.Pipe()
+	_ = server.Close()
+	return client, nil
+}
+
+func (d *tokenDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestConnectRetrySharesAttemptToken(t *testing.T) {
+	manager := newTestConnectionManager(ConnectRetryPolicy{
+		Enabled:     true,
+		MaxAttempts: 4,
+		Delays:      []time.Duration{0},
+		Budget:      5 * time.Second,
+	})
+	dialer := &tokenDialer{failures: 2}
+	metadata := adapter.InboundContext{Destination: M.ParseSocksaddr("example.com:443")}
+	ctx := adapter.WithConnectAttemptToken(context.Background(), 42)
+	conn, _, err := manager.dialTCPWithRetry(ctx, dialer, &metadata)
+	if err != nil {
+		t.Fatalf("expected success after retries, got %v", err)
+	}
+	defer conn.Close()
+	if dialer.attempts != 3 {
+		t.Fatalf("expected 3 attempts, got %d", dialer.attempts)
+	}
+	for i, token := range dialer.tokens {
+		if !dialer.loaded[i] {
+			t.Fatalf("attempt %d lost the connect attempt token", i+1)
+		}
+		if token != 42 {
+			t.Fatalf("attempt %d used token %d, want 42", i+1, token)
+		}
+	}
+}
