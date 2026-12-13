@@ -43,8 +43,11 @@ type resolveDialer struct {
 	entryFailover *entryfailover.Manager
 }
 
-func NewResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, server string, queryOptions adapter.DNSQueryOptions, fallbackDelay time.Duration) ResolveDialer {
-	entryFailoverManager := service.FromContext[*entryfailover.Manager](ctx)
+func NewResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, server string, queryOptions adapter.DNSQueryOptions, fallbackDelay time.Duration, entryFailover bool) ResolveDialer {
+	var entryFailoverManager *entryfailover.Manager
+	if entryFailover {
+		entryFailoverManager = service.FromContext[*entryfailover.Manager](ctx)
+	}
 	if parallelDialer, isParallel := dialer.(ParallelNetworkDialer); isParallel {
 		return &resolveParallelNetworkDialer{
 			resolveDialer{
