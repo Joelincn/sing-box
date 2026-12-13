@@ -427,3 +427,15 @@ urltest: connect retry failed after 4 attempts: <err>
 均为 debug 级别。注意：如果单次尝试就耗尽了调用方超时（例如面板测速 5s、节点黑洞
 5s 拨号超时），则不会发生重试，日志会显示 `stopped ... context deadline exceeded`——
 这类节点是真实不可达，重试无法恢复。
+
+## 十七、beta.1 基线升级（2026-12-13）
+
+- 新基线：`v1.15.0-beta.1-reF1nd` = `6b91b2e45`（上游 `reF1nd-testing` 强推后）
+- 旧基线：`v1.15.0-alpha.18-reF1nd` = `3db891767`
+- 同步方式：`git rebase --onto v1.15.0-beta.1-reF1nd v1.15.0-alpha.18-reF1nd mustang`
+- 重放 **25 个补丁提交**；冲突 1 处：`constant/proxy.go`（mieru 与 IKEv2 的分支插入位置重叠），
+  保留双方（IKEv2 Client/Server + Mieru）
+- 新依赖：`github.com/sagernet/sing-ikev2` / `sing-openconnect` / `sing-openvpn` /
+  `filippo.io/bigmod`，用 `GOPROXY=https://goproxy.cn,direct go mod download` 补齐
+- 备份 tag：`mustang-pre-beta1` -> 旧版本 `11458cbc0`
+- SFA 壳：`shell_ref` 恢复为 `reF1nd-testing`（内核基线已是 beta.1）
