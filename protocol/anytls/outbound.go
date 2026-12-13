@@ -68,6 +68,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Context:        ctx,
 		Options:        options.DialerOptions,
 		RemoteIsDomain: options.ServerIsDomain(),
+		EntryFailover:  true,
 	})
 	if err != nil {
 		return nil, err

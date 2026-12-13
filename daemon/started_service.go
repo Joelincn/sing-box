@@ -1508,7 +1508,7 @@ func (s *StartedService) StartNetworkQualityTest(
 		return err
 	}
 
-	resolvedDialer := dialer.NewResolveDialer(boxService.ctx, outbound, true, "", adapter.DNSQueryOptions{}, 0)
+	resolvedDialer := dialer.NewResolveDialer(boxService.ctx, outbound, true, "", adapter.DNSQueryOptions{}, 0, false)
 	httpClient := networkquality.NewHTTPClient(resolvedDialer)
 	defer httpClient.CloseIdleConnections()
 
@@ -1554,7 +1554,7 @@ func (s *StartedService) StartSTUNTest(
 		return err
 	}
 
-	resolvedDialer := dialer.NewResolveDialer(boxService.ctx, outbound, true, "", adapter.DNSQueryOptions{}, 0)
+	resolvedDialer := dialer.NewResolveDialer(boxService.ctx, outbound, true, "", adapter.DNSQueryOptions{}, 0, false)
 
 	result, stunErr := stun.Run(stun.Options{
 		Server:  request.Server,

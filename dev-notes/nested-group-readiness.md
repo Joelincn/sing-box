@@ -401,3 +401,15 @@ ss01 单域名直接返回 2 个 A 记录（走 A 竞速，不需要池）。
 | `56141.cdn…:8920` | `23.138.76.142` | `23.138.76.142` |
 
 出口 IP 完全一致，说明该服务商的入口按端口转发、与节点无关，池的归组在这套配置上是正确的。
+
+### 入口池的两处修正（2026-12-13）
+
+1. **只对节点服务器拨号生效**：原先钩子挂在 resolve dialer 上，DNS 传输（DoH/DoT 的
+   `dns.alidns.com`、`dot.pub`）也会被观察并参与竞速。现在 `dialer.NewOutbound` 显式打开
+   `EntryFailover`，只有协议 outbound 的服务器拨号器参与；DNS 传输、NTP、REALITY 握手等
+   使用 `dialer.New`，不参与。
+2. **修复 Confirm 永远拿不到管理器**：`ConnectionManager` 原先在入口池管理器注册**之前**
+   创建，构造函数里取到的是 nil，导致用户连接成功后无法 Confirm（只有 urltest 探测正常）。
+   已把入口池初始化移到 `NewConnectionManager` 之前。
+
+修正后的行为：用户连接与探测都能在完整握手成功后固定入口；日志不再出现 DNS 域名。
