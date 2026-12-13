@@ -15,9 +15,11 @@ import (
 	"github.com/sagernet/sing-box/common/connectretry"
 	"github.com/sagernet/sing-box/common/entryfailover"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-mux"
 	"github.com/sagernet/sing-snell"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
@@ -117,8 +119,12 @@ func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error) 
 	// One probe is one logical connection: retries share a token so the
 	// circuit breaker and the forced URL test count it once.
 	ctx = adapter.WithConnectAttemptToken(ctx, adapter.NewConnectAttemptToken())
+	var retryLog logger.Logger
+	if factory := service.FromContext[log.Factory](ctx); factory != nil {
+		retryLog = factory.NewLogger("urltest")
+	}
 	var result uint16
-	err := connectretry.Do(ctx, policy, func(attemptCtx context.Context) error {
+	err := connectretry.Do(ctx, policy, retryLog, func(attemptCtx context.Context) error {
 		delay, attemptErr := urlTestWithWarmup(attemptCtx, link, detour)
 		if attemptErr == nil {
 			result = delay
