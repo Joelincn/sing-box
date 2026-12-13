@@ -43,7 +43,7 @@ func TestDoRetriesUntilSuccess(t *testing.T) {
 		MaxAttempts: 4,
 		Delays:      []time.Duration{0},
 		Budget:      time.Second,
-	}, func(ctx context.Context) error {
+	}, nil, func(ctx context.Context) error {
 		attempts++
 		if attempts < 3 {
 			return errors.New("simulated reset")
@@ -60,7 +60,7 @@ func TestDoRetriesUntilSuccess(t *testing.T) {
 
 func TestDoDisabledRunsOnce(t *testing.T) {
 	attempts := 0
-	err := Do(context.Background(), Policy{}, func(ctx context.Context) error {
+	err := Do(context.Background(), Policy{}, nil, func(ctx context.Context) error {
 		attempts++
 		return errors.New("simulated reset")
 	})
@@ -79,7 +79,7 @@ func TestDoStopsOnNonRetryableError(t *testing.T) {
 		MaxAttempts: 4,
 		Delays:      []time.Duration{0},
 		Budget:      time.Second,
-	}, func(ctx context.Context) error {
+	}, nil, func(ctx context.Context) error {
 		attempts++
 		return errors.New("invalid address")
 	})
@@ -98,7 +98,7 @@ func TestDoBudgetBoundsWholeSequence(t *testing.T) {
 		MaxAttempts: 4,
 		Delays:      []time.Duration{0},
 		Budget:      50 * time.Millisecond,
-	}, func(ctx context.Context) error {
+	}, nil, func(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
 	})
