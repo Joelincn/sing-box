@@ -18,9 +18,13 @@ import (
 )
 
 type Options struct {
-	Context                 context.Context
-	Options                 option.DialerOptions
-	RemoteIsDomain          bool
+	Context        context.Context
+	Options        option.DialerOptions
+	RemoteIsDomain bool
+	// EntryFailover enables the automatic entry server failover pool. Only
+	// dialers created for an outbound server address set this: DNS transports,
+	// NTP and inbound handshake dials must not participate.
+	EntryFailover           bool
 	DirectResolver          bool
 	ResolverOnDetour        bool
 	NewDialer               bool
@@ -35,6 +39,17 @@ func New(ctx context.Context, options option.DialerOptions, remoteIsDomain bool)
 		Context:        ctx,
 		Options:        options,
 		RemoteIsDomain: remoteIsDomain,
+	})
+}
+
+// NewOutbound creates the dialer used for an outbound server address. Unlike
+// New, it opts into the entry failover pool.
+func NewOutbound(ctx context.Context, options option.DialerOptions, remoteIsDomain bool) (N.Dialer, error) {
+	return NewWithOptions(Options{
+		Context:        ctx,
+		Options:        options,
+		RemoteIsDomain: remoteIsDomain,
+		EntryFailover:  true,
 	})
 }
 
@@ -100,6 +115,7 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 			server,
 			dnsQueryOptions,
 			time.Duration(dialOptions.FallbackDelay),
+			options.EntryFailover,
 		)
 	}
 	return dialer, nil

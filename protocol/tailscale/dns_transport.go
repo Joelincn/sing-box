@@ -245,9 +245,9 @@ func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer
 		if err != nil {
 			return nil, nil, err
 		}
-		myDialer = dialer.NewResolveDialer(t.ctx, myDialer, false, "", adapter.DNSQueryOptions{Transport: bootstrapTransport}, 0)
+		myDialer = dialer.NewResolveDialer(t.ctx, myDialer, false, "", adapter.DNSQueryOptions{Transport: bootstrapTransport}, 0, false)
 	} else {
-		myDialer = dialer.NewResolveDialer(t.ctx, myDialer, false, "", t.endpoint.queryOptions, 0)
+		myDialer = dialer.NewResolveDialer(t.ctx, myDialer, false, "", t.endpoint.queryOptions, 0, false)
 	}
 	if isHTTPScheme {
 		if serverURL.Hostname() == "" {
