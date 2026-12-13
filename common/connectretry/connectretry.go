@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/sagernet/sing/common/logger"
 )
 
 const (
@@ -80,8 +82,9 @@ func Retryable(ctx context.Context, err error) bool {
 
 // Do runs attempt until it succeeds, the policy is exhausted, or a
 // non-retryable error occurs. When enabled, the whole sequence including
-// delays is bounded by policy.Budget.
-func Do(ctx context.Context, policy Policy, attempt func(ctx context.Context) error) error {
+// delays is bounded by policy.Budget. A non-nil logger records each retry at
+// debug level, so probes can be diagnosed like user connections.
+func Do(ctx context.Context, policy Policy, log logger.Logger, attempt func(ctx context.Context) error) error {
 	policy = policy.Normalized()
 	if !policy.Enabled {
 		return attempt(ctx)
@@ -108,11 +111,23 @@ func Do(ctx context.Context, policy Policy, attempt func(ctx context.Context) er
 		}
 		err = attempt(ctx)
 		if err == nil {
+			if attemptIndex > 0 && log != nil {
+				log.Debug("connect retry succeeded on attempt ", attemptIndex+1)
+			}
 			return nil
 		}
 		if !Retryable(ctx, err) {
+			if log != nil {
+				log.Debug("connect retry stopped after attempt ", attemptIndex+1, ": ", err)
+			}
 			return err
 		}
+		if log != nil && attemptIndex+1 < policy.MaxAttempts {
+			log.Debug("connect retry attempt ", attemptIndex+2, "/", policy.MaxAttempts, ": ", err)
+		}
+	}
+	if log != nil && policy.MaxAttempts > 1 {
+		log.Debug("connect retry failed after ", policy.MaxAttempts, " attempts: ", err)
 	}
 	return err
 }

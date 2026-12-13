@@ -413,3 +413,17 @@ ss01 单域名直接返回 2 个 A 记录（走 A 竞速，不需要池）。
    已把入口池初始化移到 `NewConnectionManager` 之前。
 
 修正后的行为：用户连接与探测都能在完整握手成功后固定入口；日志不再出现 DNS 域名。
+
+### 探测重试日志（2026-12-13）
+
+`connectretry.Do` 增加 `logger.Logger` 参数，urltest 探测的重试现在会输出：
+
+```
+urltest: connect retry attempt 2/4: <err>
+urltest: connect retry stopped after attempt 1: <err>
+urltest: connect retry failed after 4 attempts: <err>
+```
+
+均为 debug 级别。注意：如果单次尝试就耗尽了调用方超时（例如面板测速 5s、节点黑洞
+5s 拨号超时），则不会发生重试，日志会显示 `stopped ... context deadline exceeded`——
+这类节点是真实不可达，重试无法恢复。
