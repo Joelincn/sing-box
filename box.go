@@ -255,10 +255,6 @@ func New(options Options) (instance *Box, err error) {
 	}
 	service.MustRegister[adapter.DNSRouter](ctx, dnsRouter)
 	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
-	connectRetryPolicy := routeConnectRetryPolicy(routeOptions.ConnectRetry)
-	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"), connectRetryPolicy)
-	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
-	service.MustRegister[connectretry.Policy](ctx, connectRetryPolicy)
 	if entryFailoverOptions := routeOptions.EntryFailover; entryFailoverOptions != nil && entryFailoverOptions.Enabled {
 		var (
 			seedQueryOptions adapter.DNSQueryOptions
@@ -294,6 +290,10 @@ func New(options Options) (instance *Box, err error) {
 			internalServices = append(internalServices, entryFailoverManager)
 		}
 	}
+	connectRetryPolicy := routeConnectRetryPolicy(routeOptions.ConnectRetry)
+	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"), connectRetryPolicy)
+	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
+	service.MustRegister[connectretry.Policy](ctx, connectRetryPolicy)
 	networkManager, err := route.NewNetworkManager(ctx, logFactory.NewLogger("network"), routeOptions, dnsOptions)
 	if err != nil {
 		return nil, E.Cause(err, "initialize network manager")
