@@ -463,7 +463,11 @@ urltest: connect retry failed after 4 attempts: <err>
 - **方法 B**：STUN UDP Binding Request（XOR-MAPPED-ADDRESS），默认
   `stun.chat.bilibili.com:3478`、`stun.cloudflare.com:3478`、`stun.l.google.com:19302`。
 - **方法 C**：`route.NetworkManager.DefaultNetworkInterface()` 本地接口 global unicast 兜底。
-- 失败保留上次成功值；每 10 分钟刷新，变化时原子替换并在 info 日志打印前缀与来源。
+- 失败保留上次成功值；默认每 **60 分钟**刷新（`refresh_interval`），变化时原子替换并在 info
+  日志打印前缀与来源；首轮未成功时每 30 秒重试。
+- 启动等待（`startup_wait`，默认 3 秒）：首轮探测进行中时，尚未带 ECS 的 DNS 查询会等待探测完成
+  或超时后再发出，避免启动瞬间节点 GeoDNS 按无 ECS 返回非最佳线路；超时仍未完成则照常放行，
+  已成功的规则显式 `client_subnet` / `remove_client_subnet` 不等待。
 
 ### 配置
 
@@ -473,7 +477,7 @@ urltest: connect retry failed after 4 attempts: <err>
 }
 ```
 
-可选覆盖：`ipv4_prefix`、`ipv6_prefix`、`refresh_interval`、`timeout`、`providers`、
+可选覆盖：`ipv4_prefix`、`ipv6_prefix`、`refresh_interval`、`startup_wait`、`timeout`、`providers`、
 `stun_servers`、`bootstrap_dns`、`use_interface_fallback`。与 `dns.client_subnet` 互斥，同时配置
 会报错。
 
