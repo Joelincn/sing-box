@@ -85,6 +85,7 @@ type AutoClientSubnetOptions struct {
 	IPv4Prefix           uint8                      `json:"ipv4_prefix,omitempty"`
 	IPv6Prefix           uint8                      `json:"ipv6_prefix,omitempty"`
 	RefreshInterval      badoption.Duration         `json:"refresh_interval,omitempty"`
+	StartupWait          *badoption.Duration        `json:"startup_wait,omitempty"`
 	Timeout              badoption.Duration         `json:"timeout,omitempty"`
 	Providers            badoption.Listable[string] `json:"providers,omitempty"`
 	STUNServers          badoption.Listable[string] `json:"stun_servers,omitempty"`

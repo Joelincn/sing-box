@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"context"
 	"encoding/binary"
 	"net/netip"
 	"testing"
@@ -54,8 +55,8 @@ func TestAutoClientSubnetDefaults(t *testing.T) {
 	if options.ipv4Bits != 24 || options.ipv6Bits != 56 {
 		t.Fatalf("unexpected prefix bits: %d/%d", options.ipv4Bits, options.ipv6Bits)
 	}
-	if options.refreshInterval != 10*time.Minute || options.timeout != 3*time.Second {
-		t.Fatalf("unexpected timing: %v/%v", options.refreshInterval, options.timeout)
+	if options.refreshInterval != 60*time.Minute || options.startupWait != 3*time.Second || options.timeout != 3*time.Second {
+		t.Fatalf("unexpected timing: %v/%v/%v", options.refreshInterval, options.startupWait, options.timeout)
 	}
 	if !options.useInterfaceFallback {
 		t.Fatal("interface fallback should be enabled by default")
@@ -187,5 +188,38 @@ func TestClientResolveClientSubnetPriority(t *testing.T) {
 	options.RemoveClientSubnet = true
 	if prefix := client.resolveClientSubnet(message, options); prefix.IsValid() {
 		t.Fatalf("remove_client_subnet should win: %v", prefix)
+	}
+}
+
+func TestAutoClientSubnetStartupWait(t *testing.T) {
+	manager := &autoClientSubnetManager{
+		options:     autoClientSubnetOptions{startupWait: 40 * time.Millisecond},
+		initialDone: make(chan struct{}),
+	}
+	options := adapter.DNSQueryOptions{}
+	if !manager.needsInitialWait(options) {
+		t.Fatal("should wait before the initial probe completes")
+	}
+	startedAt := time.Now()
+	manager.waitInitial(context.Background())
+	elapsed := time.Since(startedAt)
+	if elapsed < 30*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("startup wait elapsed = %v", elapsed)
+	}
+	manager.markInitialDone()
+	if manager.needsInitialWait(options) {
+		t.Fatal("should not wait after the initial probe completes")
+	}
+	startedAt = time.Now()
+	manager.waitInitial(context.Background())
+	if time.Since(startedAt) > 10*time.Millisecond {
+		t.Fatal("waitInitial should return immediately once done")
+	}
+	// Explicit rule values do not wait for auto detection.
+	if manager.needsInitialWait(adapter.DNSQueryOptions{RemoveClientSubnet: true}) {
+		t.Fatal("remove_client_subnet should not wait")
+	}
+	if manager.needsInitialWait(adapter.DNSQueryOptions{ClientSubnet: netip.MustParsePrefix("1.2.3.0/24")}) {
+		t.Fatal("explicit client_subnet should not wait")
 	}
 }
