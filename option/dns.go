@@ -91,6 +91,7 @@ type AutoClientSubnetOptions struct {
 	STUNServers          badoption.Listable[string] `json:"stun_servers,omitempty"`
 	BootstrapDNS         badoption.Listable[string] `json:"bootstrap_dns,omitempty"`
 	UseInterfaceFallback *bool                      `json:"use_interface_fallback,omitempty"`
+	SyncDNSStrategy      *bool                      `json:"sync_dns_strategy,omitempty"`
 }
 
 type _OptimisticDNSOptions struct {

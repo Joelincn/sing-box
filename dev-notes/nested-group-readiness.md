@@ -482,8 +482,14 @@ urltest: connect retry failed after 4 attempts: <err>
 ```
 
 可选覆盖：`ipv4_prefix`、`ipv6_prefix`、`refresh_interval`、`startup_wait`、`timeout`、`providers`、
-`stun_servers`、`bootstrap_dns`、`use_interface_fallback`。与 `dns.client_subnet` 互斥，同时配置
-会报错。
+`stun_servers`、`bootstrap_dns`、`use_interface_fallback`、`sync_dns_strategy`。与
+`dns.client_subnet` 互斥，同时配置会报错。
+
+探测状态更新后会同步动态覆盖 Router 的默认 `dns.strategy`：双栈可用 → `prefer_ipv6`；
+仅 IPv4 → `ipv4_only`；仅 IPv6 → `ipv6_only`；尚无探测结果时保持启动时的原配置。规则/解析器
+显式指定的 `strategy` 仍然优先，不受此动态默认值影响；每次变更会打印
+`auto client subnet: dns strategy set to ...`。该同步默认开启，需显式设置
+`"sync_dns_strategy": false` 才会关闭（关闭后仅更新自动 ECS 前缀，不修改 `dns.strategy`）。
 
 ### 接入点
 

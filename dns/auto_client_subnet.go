@@ -20,6 +20,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -78,6 +79,7 @@ type autoClientSubnetOptions struct {
 	stunServers          []stunServerAddress
 	bootstrapDNS         []netip.AddrPort
 	useInterfaceFallback bool
+	syncDNSStrategy      bool
 }
 
 type stunServerAddress struct {
@@ -93,13 +95,14 @@ type autoClientSubnetState struct {
 }
 
 type autoClientSubnetManager struct {
-	ctx         context.Context
-	logger      logger.Logger
-	options     autoClientSubnetOptions
-	state       atomic.Pointer[autoClientSubnetState]
-	dialer      N.Dialer
-	initialDone chan struct{}
-	initialOnce sync.Once
+	ctx           context.Context
+	logger        logger.Logger
+	options       autoClientSubnetOptions
+	state         atomic.Pointer[autoClientSubnetState]
+	dialer        N.Dialer
+	initialDone   chan struct{}
+	initialOnce   sync.Once
+	onStateChange func(v4, v6 netip.Prefix)
 
 	startOnce sync.Once
 	access    sync.Mutex
@@ -107,16 +110,17 @@ type autoClientSubnetManager struct {
 	pendingV6 netip.Prefix
 }
 
-func newAutoClientSubnetManager(ctx context.Context, logger logger.Logger, raw *option.AutoClientSubnetOptions) (*autoClientSubnetManager, error) {
+func newAutoClientSubnetManager(ctx context.Context, logger logger.Logger, raw *option.AutoClientSubnetOptions, onStateChange func(v4, v6 netip.Prefix)) (*autoClientSubnetManager, error) {
 	options, err := normalizeAutoClientSubnetOptions(raw)
 	if err != nil {
 		return nil, err
 	}
 	return &autoClientSubnetManager{
-		ctx:         ctx,
-		logger:      logger,
-		options:     options,
-		initialDone: make(chan struct{}),
+		ctx:           ctx,
+		logger:        logger,
+		options:       options,
+		initialDone:   make(chan struct{}),
+		onStateChange: onStateChange,
 	}, nil
 }
 
@@ -131,6 +135,7 @@ func normalizeAutoClientSubnetOptions(raw *option.AutoClientSubnetOptions) (auto
 		startupWait:          defaultAutoClientSubnetStartupWait,
 		timeout:              defaultAutoClientSubnetTimeout,
 		useInterfaceFallback: true,
+		syncDNSStrategy:      true,
 	}
 	if raw.IPv4Prefix != 0 {
 		if raw.IPv4Prefix > 32 {
@@ -159,6 +164,9 @@ func normalizeAutoClientSubnetOptions(raw *option.AutoClientSubnetOptions) (auto
 	}
 	if raw.UseInterfaceFallback != nil {
 		options.useInterfaceFallback = *raw.UseInterfaceFallback
+	}
+	if raw.SyncDNSStrategy != nil {
+		options.syncDNSStrategy = *raw.SyncDNSStrategy
 	}
 	options.providers = append([]string(nil), raw.Providers...)
 	if len(options.providers) == 0 {
@@ -1032,6 +1040,9 @@ func (m *autoClientSubnetManager) applyProbe(v4, v6 autoClientSubnetProbe) {
 		return
 	}
 	m.state.Store(&updated)
+	if m.options.syncDNSStrategy && m.onStateChange != nil {
+		m.onStateChange(updated.v4, updated.v6)
+	}
 	v4Source := updated.v4Source
 	if v4Source == "" {
 		v4Source = "-"
@@ -1058,6 +1069,19 @@ func acceptAutoClientSubnetCandidate(current, candidate netip.Prefix, votes int,
 	}
 	*pending = candidate
 	return current, false
+}
+
+func autoClientSubnetDomainStrategy(hasIPv4, hasIPv6 bool) C.DomainStrategy {
+	switch {
+	case hasIPv4 && hasIPv6:
+		return C.DomainStrategyPreferIPv6
+	case hasIPv4:
+		return C.DomainStrategyIPv4Only
+	case hasIPv6:
+		return C.DomainStrategyIPv6Only
+	default:
+		return C.DomainStrategyAsIS
+	}
 }
 
 func formatAutoClientSubnetPrefix(prefix netip.Prefix) string {
