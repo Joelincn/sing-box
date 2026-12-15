@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -45,7 +46,7 @@ type Router struct {
 	clientStartOnce        sync.Once
 	rawRules               []option.DNSRule
 	rules                  []adapter.DNSRule
-	defaultDomainStrategy  C.DomainStrategy
+	defaultDomainStrategy  atomic.Uint32
 	dnsReverseMapping      *freelru.Cache[netip.Addr, string]
 	platformInterface      adapter.PlatformInterface
 	legacyDNSMode          bool
@@ -67,11 +68,11 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 		powerManager:           service.FromContext[*powerreport.Manager](ctx),
 		rawRules:               make([]option.DNSRule, 0, len(options.Rules)),
 		rules:                  make([]adapter.DNSRule, 0, len(options.Rules)),
-		defaultDomainStrategy:  C.DomainStrategy(options.Strategy),
 		defaultRejectRcode:     options.DefaultRejectRcode.Build(),
 		allowResolverDiscovery: options.AllowResolverDiscovery,
 		ruleByUUID:             make(map[string]adapter.DNSRule),
 	}
+	router.defaultDomainStrategy.Store(uint32(options.Strategy))
 	if options.DNSClientOptions.IndependentCache {
 		deprecated.Report(ctx, deprecated.OptionIndependentDNSCache)
 	}
@@ -79,7 +80,7 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 		if options.DNSClientOptions.ClientSubnet != nil {
 			return nil, E.New("`auto_client_subnet` is conflict with `client_subnet`")
 		}
-		autoClientSubnet, autoErr := newAutoClientSubnetManager(ctx, logFactory.NewLogger("auto-client-subnet"), autoOptions)
+		autoClientSubnet, autoErr := newAutoClientSubnetManager(ctx, logFactory.NewLogger("auto-client-subnet"), autoOptions, router.applyAutoClientSubnetStrategy)
 		if autoErr != nil {
 			return nil, E.Cause(autoErr, "initialize auto client subnet")
 		}
@@ -621,9 +622,24 @@ func dnsRejectResponse(message *mDNS.Msg, actionRcode int, defaultRcode int) *mD
 	return response
 }
 
+func (r *Router) effectiveDomainStrategy() C.DomainStrategy {
+	return C.DomainStrategy(r.defaultDomainStrategy.Load())
+}
+
+func (r *Router) applyAutoClientSubnetStrategy(v4, v6 netip.Prefix) {
+	strategy := autoClientSubnetDomainStrategy(v4.IsValid(), v6.IsValid())
+	if strategy == C.DomainStrategyAsIS {
+		return
+	}
+	previous := C.DomainStrategy(r.defaultDomainStrategy.Swap(uint32(strategy)))
+	if previous != strategy && r.logger != nil {
+		r.logger.Info("auto client subnet: dns strategy set to ", option.DomainStrategy(strategy).String())
+	}
+}
+
 func (r *Router) finalizeExchangeOptions(options adapter.DNSQueryOptions) adapter.DNSQueryOptions {
 	if options.Strategy == C.DomainStrategyAsIS {
-		options.Strategy = r.defaultDomainStrategy
+		options.Strategy = r.effectiveDomainStrategy()
 	}
 	return options
 }
@@ -1018,7 +1034,7 @@ func (r *Router) resolveLookupStrategy(options adapter.DNSQueryOptions) C.Domain
 	if options.Strategy != C.DomainStrategyAsIS {
 		return options.Strategy
 	}
-	return r.defaultDomainStrategy
+	return r.effectiveDomainStrategy()
 }
 
 func withLookupQueryMetadata(ctx context.Context, qType uint16) context.Context {
@@ -1381,7 +1397,7 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 	if options.Transport != nil {
 		transport := options.Transport
 		if options.Strategy == C.DomainStrategyAsIS {
-			options.Strategy = r.defaultDomainStrategy
+			options.Strategy = r.effectiveDomainStrategy()
 		}
 		responseAddrs, err = r.client.Lookup(ctx, transport, domain, options, nil)
 	} else if !legacyDNSMode {
@@ -1437,7 +1453,7 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 			}
 			responseCheck := addressLimitResponseCheck(rule, metadata)
 			if dnsOptions.Strategy == C.DomainStrategyAsIS {
-				dnsOptions.Strategy = r.defaultDomainStrategy
+				dnsOptions.Strategy = r.effectiveDomainStrategy()
 			}
 			responseAddrs, err = r.client.Lookup(dnsCtx, transport, domain, dnsOptions, responseCheck)
 			if responseCheck == nil || err == nil {

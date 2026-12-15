@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 
 	mDNS "github.com/miekg/dns"
@@ -62,8 +64,19 @@ func TestAutoClientSubnetDefaults(t *testing.T) {
 	if !options.useInterfaceFallback {
 		t.Fatal("interface fallback should be enabled by default")
 	}
+	if !options.syncDNSStrategy {
+		t.Fatal("DNS strategy sync should be enabled by default")
+	}
 	if len(options.providers) == 0 || len(options.stunServers) == 0 || len(options.bootstrapDNS) == 0 {
 		t.Fatal("default probe sources should be populated")
+	}
+	disabled := false
+	options, err = normalizeAutoClientSubnetOptions(&option.AutoClientSubnetOptions{Enabled: true, SyncDNSStrategy: &disabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.syncDNSStrategy {
+		t.Fatal("explicit sync_dns_strategy=false should disable DNS strategy sync")
 	}
 }
 
@@ -222,6 +235,92 @@ func TestAutoClientSubnetStartupWait(t *testing.T) {
 	}
 	if manager.needsInitialWait(adapter.DNSQueryOptions{ClientSubnet: netip.MustParsePrefix("1.2.3.0/24")}) {
 		t.Fatal("explicit client_subnet should not wait")
+	}
+}
+
+func TestAutoClientSubnetDomainStrategy(t *testing.T) {
+	cases := []struct {
+		name     string
+		hasIPv4  bool
+		hasIPv6  bool
+		expected C.DomainStrategy
+	}{
+		{"dual stack", true, true, C.DomainStrategyPreferIPv6},
+		{"ipv4 only", true, false, C.DomainStrategyIPv4Only},
+		{"ipv6 only", false, true, C.DomainStrategyIPv6Only},
+		{"no detection", false, false, C.DomainStrategyAsIS},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if strategy := autoClientSubnetDomainStrategy(testCase.hasIPv4, testCase.hasIPv6); strategy != testCase.expected {
+				t.Fatalf("strategy = %d, expected %d", strategy, testCase.expected)
+			}
+		})
+	}
+}
+
+func TestAutoClientSubnetSyncDNSStrategy(t *testing.T) {
+	newManager := func(sync bool, calls *int) *autoClientSubnetManager {
+		manager := &autoClientSubnetManager{
+			logger: log.NewNOPFactory().Logger(),
+			options: autoClientSubnetOptions{
+				ipv4Bits:        24,
+				ipv6Bits:        56,
+				syncDNSStrategy: sync,
+			},
+			onStateChange: func(netip.Prefix, netip.Prefix) {
+				*calls++
+			},
+		}
+		return manager
+	}
+	disabledCalls := 0
+	disabledManager := newManager(false, &disabledCalls)
+	disabledManager.applyProbe(autoClientSubnetProbe{
+		address: netip.MustParseAddr("220.198.216.194"),
+		votes:   2,
+		source:  "test",
+		ok:      true,
+	}, autoClientSubnetProbe{})
+	if disabledCalls != 0 {
+		t.Fatalf("sync_dns_strategy=false should not invoke strategy callback, calls = %d", disabledCalls)
+	}
+	if disabledManager.state.Load() == nil {
+		t.Fatal("ECS state should still be updated when strategy sync is disabled")
+	}
+	enabledCalls := 0
+	enabledManager := newManager(true, &enabledCalls)
+	enabledManager.applyProbe(autoClientSubnetProbe{
+		address: netip.MustParseAddr("220.198.216.194"),
+		votes:   2,
+		source:  "test",
+		ok:      true,
+	}, autoClientSubnetProbe{})
+	if enabledCalls != 1 {
+		t.Fatalf("sync_dns_strategy=true should invoke strategy callback once, calls = %d", enabledCalls)
+	}
+}
+
+func TestRouterApplyAutoClientSubnetStrategy(t *testing.T) {
+	router := &Router{logger: log.NewNOPFactory().NewLogger("dns")}
+	router.defaultDomainStrategy.Store(uint32(C.DomainStrategyPreferIPv4))
+	v4 := netip.MustParsePrefix("220.198.216.0/24")
+	v6 := netip.MustParsePrefix("2408:8256:b8b::/56")
+	router.applyAutoClientSubnetStrategy(v4, v6)
+	if strategy := router.effectiveDomainStrategy(); strategy != C.DomainStrategyPreferIPv6 {
+		t.Fatalf("dual stack strategy = %d", strategy)
+	}
+	router.applyAutoClientSubnetStrategy(v4, netip.Prefix{})
+	if strategy := router.effectiveDomainStrategy(); strategy != C.DomainStrategyIPv4Only {
+		t.Fatalf("ipv4-only strategy = %d", strategy)
+	}
+	router.applyAutoClientSubnetStrategy(netip.Prefix{}, v6)
+	if strategy := router.effectiveDomainStrategy(); strategy != C.DomainStrategyIPv6Only {
+		t.Fatalf("ipv6-only strategy = %d", strategy)
+	}
+	router.applyAutoClientSubnetStrategy(netip.Prefix{}, netip.Prefix{})
+	if strategy := router.effectiveDomainStrategy(); strategy != C.DomainStrategyIPv6Only {
+		t.Fatalf("empty detection should keep previous strategy = %d", strategy)
 	}
 }
 
