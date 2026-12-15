@@ -207,7 +207,6 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if legacyDNSMode && modeFlags.neededFromStrategy {
 			deprecated.Report(r.ctx, deprecated.OptionLegacyDNSRuleStrategy)
 		}
-	case adapter.StartStatePostStart:
 		if r.autoClientSubnet != nil {
 			r.autoClientSubnet.start(scope)
 		}

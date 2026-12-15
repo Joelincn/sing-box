@@ -376,6 +376,9 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 			common.All(message.Extra[0].(*dns.OPT).Option, func(it dns.EDNS0) bool {
 				return it.Option() == dns.EDNS0SUBNET
 			}))
+	if c.autoClientSubnet != nil && c.autoClientSubnet.needsInitialWait(options) {
+		c.autoClientSubnet.waitInitial(ctx)
+	}
 	message = c.prepareExchangeMessage(message, options)
 	disableCache := !isSimpleRequest || c.disableCache || options.DisableCache
 	operation := &exchangeOperation{

@@ -33,8 +33,10 @@ import (
 const (
 	defaultAutoClientSubnetIPv4Prefix  = 24
 	defaultAutoClientSubnetIPv6Prefix  = 56
-	defaultAutoClientSubnetRefresh     = 10 * time.Minute
+	defaultAutoClientSubnetRefresh     = 60 * time.Minute
+	defaultAutoClientSubnetStartupWait = 3 * time.Second
 	defaultAutoClientSubnetTimeout     = 3 * time.Second
+	defaultAutoClientSubnetRetry       = 30 * time.Second
 	defaultAutoClientSubnetBootstrapTO = time.Second
 )
 
@@ -70,6 +72,7 @@ type autoClientSubnetOptions struct {
 	ipv4Bits             int
 	ipv6Bits             int
 	refreshInterval      time.Duration
+	startupWait          time.Duration
 	timeout              time.Duration
 	providers            []string
 	stunServers          []stunServerAddress
@@ -90,11 +93,13 @@ type autoClientSubnetState struct {
 }
 
 type autoClientSubnetManager struct {
-	ctx     context.Context
-	logger  logger.Logger
-	options autoClientSubnetOptions
-	state   atomic.Pointer[autoClientSubnetState]
-	dialer  N.Dialer
+	ctx         context.Context
+	logger      logger.Logger
+	options     autoClientSubnetOptions
+	state       atomic.Pointer[autoClientSubnetState]
+	dialer      N.Dialer
+	initialDone chan struct{}
+	initialOnce sync.Once
 
 	startOnce sync.Once
 	access    sync.Mutex
@@ -108,9 +113,10 @@ func newAutoClientSubnetManager(ctx context.Context, logger logger.Logger, raw *
 		return nil, err
 	}
 	return &autoClientSubnetManager{
-		ctx:     ctx,
-		logger:  logger,
-		options: options,
+		ctx:         ctx,
+		logger:      logger,
+		options:     options,
+		initialDone: make(chan struct{}),
 	}, nil
 }
 
@@ -122,6 +128,7 @@ func normalizeAutoClientSubnetOptions(raw *option.AutoClientSubnetOptions) (auto
 		ipv4Bits:             defaultAutoClientSubnetIPv4Prefix,
 		ipv6Bits:             defaultAutoClientSubnetIPv6Prefix,
 		refreshInterval:      defaultAutoClientSubnetRefresh,
+		startupWait:          defaultAutoClientSubnetStartupWait,
 		timeout:              defaultAutoClientSubnetTimeout,
 		useInterfaceFallback: true,
 	}
@@ -139,6 +146,13 @@ func normalizeAutoClientSubnetOptions(raw *option.AutoClientSubnetOptions) (auto
 	}
 	if raw.RefreshInterval > 0 {
 		options.refreshInterval = time.Duration(raw.RefreshInterval)
+	}
+	if raw.StartupWait != nil {
+		startupWait := time.Duration(*raw.StartupWait)
+		if startupWait < 0 {
+			return autoClientSubnetOptions{}, E.New("invalid startup_wait: ", startupWait)
+		}
+		options.startupWait = startupWait
 	}
 	if raw.Timeout > 0 {
 		options.timeout = time.Duration(raw.Timeout)
@@ -249,19 +263,61 @@ func (m *autoClientSubnetManager) run(ctx context.Context) {
 	directDialer, err := dialer.NewDefault(ctx, option.DialerOptions{})
 	if err != nil {
 		m.logger.Warn("auto client subnet: initialize direct dialer: ", err)
+		m.markInitialDone()
 		return
 	}
 	m.dialer = directDialer
 	m.refresh(ctx)
-	ticker := time.NewTicker(m.options.refreshInterval)
-	defer ticker.Stop()
+	m.markInitialDone()
 	for {
+		delay := m.options.refreshInterval
+		if state := m.state.Load(); state == nil && defaultAutoClientSubnetRetry < delay {
+			delay = defaultAutoClientSubnetRetry
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			m.refresh(ctx)
+		case <-timer.C:
 		}
+		m.refresh(ctx)
+	}
+}
+
+func (m *autoClientSubnetManager) markInitialDone() {
+	m.initialOnce.Do(func() {
+		close(m.initialDone)
+	})
+}
+
+func (m *autoClientSubnetManager) needsInitialWait(options adapter.DNSQueryOptions) bool {
+	if m == nil || m.options.startupWait <= 0 || options.RemoveClientSubnet || options.ClientSubnet.IsValid() {
+		return false
+	}
+	select {
+	case <-m.initialDone:
+		return false
+	default:
+		return true
+	}
+}
+
+func (m *autoClientSubnetManager) waitInitial(ctx context.Context) {
+	if m == nil || m.options.startupWait <= 0 {
+		return
+	}
+	select {
+	case <-m.initialDone:
+		return
+	default:
+	}
+	timer := time.NewTimer(m.options.startupWait)
+	defer timer.Stop()
+	select {
+	case <-m.initialDone:
+	case <-timer.C:
+	case <-ctx.Done():
 	}
 }
 
