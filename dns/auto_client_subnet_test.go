@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -221,5 +222,29 @@ func TestAutoClientSubnetStartupWait(t *testing.T) {
 	}
 	if manager.needsInitialWait(adapter.DNSQueryOptions{ClientSubnet: netip.MustParsePrefix("1.2.3.0/24")}) {
 		t.Fatal("explicit client_subnet should not wait")
+	}
+}
+
+func TestAutoClientSubnetBypassWarning(t *testing.T) {
+	if warning := autoClientSubnetBypassWarning(true, adapter.NetworkOptions{}, 0, true, true); warning != "" {
+		t.Fatalf("unexpected warning on android with auto detect and platform control: %q", warning)
+	}
+	if warning := autoClientSubnetBypassWarning(false, adapter.NetworkOptions{}, 0, true, true); !strings.Contains(warning, "route.auto_detect_interface") {
+		t.Fatalf("expected auto_detect_interface hint, got %q", warning)
+	}
+	if warning := autoClientSubnetBypassWarning(true, adapter.NetworkOptions{}, 0, true, false); !strings.Contains(warning, "AutoDetectInterfaceControl") {
+		t.Fatalf("expected platform capability hint, got %q", warning)
+	}
+	if warning := autoClientSubnetBypassWarning(false, adapter.NetworkOptions{RoutingMark: 7894}, 0, false, false); warning != "" {
+		t.Fatalf("routing mark should suppress warning, got %q", warning)
+	}
+	if warning := autoClientSubnetBypassWarning(false, adapter.NetworkOptions{BindInterface: "eth0"}, 0, false, false); warning != "" {
+		t.Fatalf("bind interface should suppress warning, got %q", warning)
+	}
+	if warning := autoClientSubnetBypassWarning(false, adapter.NetworkOptions{}, 0x1234, false, false); warning != "" {
+		t.Fatalf("auto redirect mark should suppress warning, got %q", warning)
+	}
+	if warning := autoClientSubnetBypassWarning(false, adapter.NetworkOptions{}, 0, false, false); !strings.Contains(warning, "no direct-route bypass") {
+		t.Fatalf("expected no bypass warning, got %q", warning)
 	}
 }
