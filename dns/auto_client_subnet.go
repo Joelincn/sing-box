@@ -260,6 +260,7 @@ func (m *autoClientSubnetManager) start(scope *adapter.Scope) {
 }
 
 func (m *autoClientSubnetManager) run(ctx context.Context) {
+	m.logBypassWarning(ctx)
 	directDialer, err := dialer.NewDefault(ctx, option.DialerOptions{})
 	if err != nil {
 		m.logger.Warn("auto client subnet: initialize direct dialer: ", err)
@@ -283,6 +284,42 @@ func (m *autoClientSubnetManager) run(ctx context.Context) {
 		}
 		m.refresh(ctx)
 	}
+}
+
+func (m *autoClientSubnetManager) logBypassWarning(ctx context.Context) {
+	networkManager := service.FromContext[adapter.NetworkManager](ctx)
+	if networkManager == nil {
+		return
+	}
+	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
+	platformNetworkInterfaces := platformInterface != nil && platformInterface.UsePlatformNetworkInterfaces()
+	platformControl := platformInterface != nil && platformInterface.UsePlatformAutoDetectInterfaceControl()
+	warning := autoClientSubnetBypassWarning(
+		networkManager.AutoDetectInterface(),
+		networkManager.DefaultOptions(),
+		networkManager.AutoRedirectOutputMark(),
+		platformNetworkInterfaces,
+		platformControl,
+	)
+	if warning != "" {
+		m.logger.Warn("auto client subnet: ", warning)
+	}
+}
+
+func autoClientSubnetBypassWarning(autoDetect bool, defaultOptions adapter.NetworkOptions, autoRedirectMark uint32, platformNetworkInterfaces, platformControl bool) string {
+	if platformNetworkInterfaces {
+		if !autoDetect {
+			return "route.auto_detect_interface is disabled; direct probes may not bypass the platform VPN/tunnel and can detect a wrong egress address; enable route.auto_detect_interface"
+		}
+		if !platformControl {
+			return "platform does not provide AutoDetectInterfaceControl (VpnService protect); direct probes may not bypass the VPN/tunnel and can detect a wrong egress address; update the platform implementation"
+		}
+		return ""
+	}
+	if autoDetect || defaultOptions.BindInterface != "" || defaultOptions.RoutingMark != 0 || autoRedirectMark != 0 {
+		return ""
+	}
+	return "no direct-route bypass is configured (route.auto_detect_interface, route.default_mark or tun.auto_redirect_output_mark); direct probes may follow the tunnel and detect a wrong egress address; configure one of them or disable auto_client_subnet"
 }
 
 func (m *autoClientSubnetManager) markInitialDone() {
