@@ -119,6 +119,7 @@ type Client struct {
 	minCacheTTL       uint32
 	maxCacheTTL       uint32
 	clientSubnet      netip.Prefix
+	autoClientSubnet  *autoClientSubnetManager
 	rdrc              adapter.RDRCStore
 	initRDRCFunc      func() adapter.RDRCStore
 	dnsCache          adapter.DNSCacheStore
@@ -143,6 +144,7 @@ type ClientOptions struct {
 	MinCacheTTL       uint32
 	MaxCacheTTL       uint32
 	ClientSubnet      netip.Prefix
+	autoClientSubnet  *autoClientSubnetManager
 	RDRC              func() adapter.RDRCStore
 	DNSCache          func() adapter.DNSCacheStore
 	Logger            logger.ContextLogger
@@ -161,6 +163,7 @@ func NewClient(options ClientOptions) *Client {
 		minCacheTTL:       options.MinCacheTTL,
 		maxCacheTTL:       options.MaxCacheTTL,
 		clientSubnet:      options.ClientSubnet,
+		autoClientSubnet:  options.autoClientSubnet,
 		initRDRCFunc:      options.RDRC,
 		initDNSCacheFunc:  options.DNSCache,
 		logger:            options.Logger,
@@ -880,14 +883,29 @@ func (c *Client) prepareExchangeMessage(message *dns.Msg, options adapter.DNSQue
 	if options.RemoveClientSubnet {
 		return removeClientSubnet(message)
 	}
-	clientSubnet := options.ClientSubnet
-	if !clientSubnet.IsValid() {
-		clientSubnet = c.clientSubnet
-	}
+	clientSubnet := c.resolveClientSubnet(message, options)
 	if clientSubnet.IsValid() {
 		message = SetClientSubnet(message, clientSubnet)
 	}
 	return message
+}
+
+func (c *Client) resolveClientSubnet(message *dns.Msg, options adapter.DNSQueryOptions) netip.Prefix {
+	if options.RemoveClientSubnet {
+		return netip.Prefix{}
+	}
+	if options.ClientSubnet.IsValid() {
+		return options.ClientSubnet
+	}
+	if c.clientSubnet.IsValid() {
+		return c.clientSubnet
+	}
+	if c.autoClientSubnet != nil {
+		if prefix := c.autoClientSubnet.prefixForMessage(message); prefix.IsValid() {
+			return prefix
+		}
+	}
+	return netip.Prefix{}
 }
 
 func stripDNSPadding(response *dns.Msg) {

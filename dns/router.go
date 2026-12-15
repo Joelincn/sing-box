@@ -55,6 +55,7 @@ type Router struct {
 	rulesAccess            sync.RWMutex
 	started                bool
 	closing                bool
+	autoClientSubnet       *autoClientSubnetManager
 	defaultRejectRcode     int
 	allowResolverDiscovery bool
 	ruleByUUID             map[string]adapter.DNSRule
@@ -76,6 +77,16 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 	}
 	if options.DNSClientOptions.IndependentCache {
 		deprecated.Report(ctx, deprecated.OptionIndependentDNSCache)
+	}
+	if autoOptions := options.DNSClientOptions.AutoClientSubnet; autoOptions != nil && autoOptions.Enabled {
+		if options.DNSClientOptions.ClientSubnet != nil {
+			return nil, E.New("`auto_client_subnet` is conflict with `client_subnet`")
+		}
+		autoClientSubnet, autoErr := newAutoClientSubnetManager(ctx, logFactory.NewLogger("auto-client-subnet"), autoOptions)
+		if autoErr != nil {
+			return nil, E.Cause(autoErr, "initialize auto client subnet")
+		}
+		router.autoClientSubnet = autoClientSubnet
 	}
 	var optimisticTimeout time.Duration
 	optimisticOptions := common.PtrValueOrDefault(options.DNSClientOptions.Optimistic)
@@ -102,6 +113,7 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 		MinCacheTTL:       options.DNSClientOptions.MinCacheTTL,
 		MaxCacheTTL:       options.DNSClientOptions.MaxCacheTTL,
 		ClientSubnet:      options.DNSClientOptions.ClientSubnet.Build(netip.Prefix{}),
+		autoClientSubnet:  router.autoClientSubnet,
 		RDRC: func() adapter.RDRCStore {
 			cacheFile := service.FromContext[adapter.CacheFile](ctx)
 			if cacheFile == nil {
@@ -194,6 +206,10 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		if legacyDNSMode && modeFlags.neededFromStrategy {
 			deprecated.Report(r.ctx, deprecated.OptionLegacyDNSRuleStrategy)
+		}
+	case adapter.StartStatePostStart:
+		if r.autoClientSubnet != nil {
+			r.autoClientSubnet.start(scope)
 		}
 	}
 	return nil

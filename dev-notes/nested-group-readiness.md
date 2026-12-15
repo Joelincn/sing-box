@@ -439,3 +439,60 @@ urltest: connect retry failed after 4 attempts: <err>
   `filippo.io/bigmod`，用 `GOPROXY=https://goproxy.cn,direct go mod download` 补齐
 - 备份 tag：`mustang-pre-beta1` -> 旧版本 `11458cbc0`
 - SFA 壳：`shell_ref` 恢复为 `reF1nd-testing`（内核基线已是 beta.1）
+
+## 十八、自动 ECS（auto_client_subnet，2026-12-14）
+
+### 目标
+
+启动和周期性探测底层真实网络出口 IP，自动转换为掩码前缀（IPv4 默认 /24、IPv6 默认 /56），
+作为所有 DNS 查询的默认 EDNS Client Subnet。仅需 `"dns.auto_client_subnet": {"enabled": true}`，
+其余参数全自动；显式规则 `client_subnet` / `remove_client_subnet` 仍然优先。
+
+### 探测链路（全部自动，无需手写工作参数）
+
+- **直连拨号器**：复用 `common/dialer.NewDefault(ctx, option.DialerOptions{})`，自动继承
+  `route.default_mark`（当前 ShellCrash 为 7894）、`tun.auto_redirect_output_mark`、
+  `route.auto_detect_interface` 绑定，Android 走平台 `AutoDetectInterfaceControl`（VPN protect），
+  Windows/Linux/macOS 走默认接口绑定；不经过路由规则/代理/TPROXY。
+- **独立 bootstrap DNS**：直连 UDP/TCP 53 查询 IP 字面量的公共 resolver（默认
+  223.5.5.5、119.29.29.29、114.114.114.114、1.1.1.1、8.8.8.8），完全绕开 sing-box DNS /
+  fakeip；解析结果过滤 fakeip（198.18.0.0/15、fc00::/7）、私有、CGNAT、链路本地等。
+- **方法 A**：HTTPS 回显多 provider 并发探测，按 IPv4/IPv6 分别用 A/AAAA 解析并强制对应地址拨号；
+  默认 `myip.ipip.net`、`ip.sb`、`ifconfig.me/ip`、`icanhazip.com`、`ipinfo.io/ip`、
+  `api.ipify.org`；响应严格提取合法公网地址，多来源投票，单票变化需连续两轮确认。
+- **方法 B**：STUN UDP Binding Request（XOR-MAPPED-ADDRESS），默认
+  `stun.chat.bilibili.com:3478`、`stun.cloudflare.com:3478`、`stun.l.google.com:19302`。
+- **方法 C**：`route.NetworkManager.DefaultNetworkInterface()` 本地接口 global unicast 兜底。
+- 失败保留上次成功值；每 10 分钟刷新，变化时原子替换并在 info 日志打印前缀与来源。
+
+### 配置
+
+```json
+"dns": {
+  "auto_client_subnet": { "enabled": true }
+}
+```
+
+可选覆盖：`ipv4_prefix`、`ipv6_prefix`、`refresh_interval`、`timeout`、`providers`、
+`stun_servers`、`bootstrap_dns`、`use_interface_fallback`。与 `dns.client_subnet` 互斥，同时配置
+会报错。
+
+### 接入点
+
+- `dns/auto_client_subnet.go`：探测、bootstrap、STUN、状态管理（`Router.Start` PostStart 启动，
+  `scope.Add` 取消）。
+- `dns/client.go`：`resolveClientSubnet` 按查询类型选择 v4/v6 前缀；`prepareExchangeMessage`
+  与缓存 key 共用同一次解析结果；前缀变化自动切换缓存 key，旧缓存自然失效。
+- `option/dns.go`：`AutoClientSubnetOptions`。
+
+### 验证
+
+- 单测：回显解析（纯 IP/中文文本/JSON/标签前缀/拒 fakeip 与私网）、默认值、前缀按 A/AAAA
+  选择、单票待确认/双票立即生效、STUN XOR-MAPPED-ADDRESS 解析、bootstrap/STUN 地址校验、
+  规则优先级。
+- 本机 mock DNS 实测：A 查询收到 `family=1 src=/24 ip=14.219.91.0`，AAAA 查询收到
+  `family=2 src=/56 ip=240e:03bc:0064:0f00::/56` 前 56 位。
+- JDCloudAX6000 路由器实测：直连拨号器（default_mark=7894）自动探测成功，
+  `ipv4=14.219.91.0/24 ipv6=240e:3bc:64:f00::/56`，DNS 查询携带 ECS 正确到达测试服务器；
+  多个 provider 成功（myip.ipip.net / ifconfig.me / icanhazip.com / ipinfo.io），
+  `api.ipify.org` 在本地线路被拒连接，`ip.sb` 响应解析失败，已自动由其它来源投票完成。
