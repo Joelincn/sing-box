@@ -465,6 +465,10 @@ urltest: connect retry failed after 4 attempts: <err>
 - **方法 C**：`route.NetworkManager.DefaultNetworkInterface()` 本地接口 global unicast 兜底。
 - 失败保留上次成功值；默认每 **60 分钟**刷新（`refresh_interval`），变化时原子替换并在 info
   日志打印前缀与来源；首轮未成功时每 30 秒重试。
+- 自动绕行缺失时会打 warning（不静默失效）：Android/平台接口模式下若
+  `route.auto_detect_interface` 关闭会提示开启；平台未实现 `AutoDetectInterfaceControl`
+  （VpnService protect）也会提示；Linux/Windows/macOS 下若 `auto_detect_interface`、
+  `default_mark`、`tun.auto_redirect_output_mark`、`bind_interface` 全都没有也会提示。
 - 启动等待（`startup_wait`，默认 3 秒）：首轮探测进行中时，尚未带 ECS 的 DNS 查询会等待探测完成
   或超时后再发出，避免启动瞬间节点 GeoDNS 按无 ECS 返回非最佳线路；超时仍未完成则照常放行，
   已成功的规则显式 `client_subnet` / `remove_client_subnet` 不等待。
