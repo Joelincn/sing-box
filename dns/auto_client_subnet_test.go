@@ -1,0 +1,191 @@
+package dns
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
+
+	mDNS "github.com/miekg/dns"
+)
+
+func TestParseEchoAddress(t *testing.T) {
+	cases := []struct {
+		name      string
+		body      string
+		wantIPv6  bool
+		want      string
+		wantFound bool
+	}{
+		{"plain v4", "14.219.91.197\n", false, "14.219.91.197", true},
+		{"ipip v4 text", "当前 IP：14.219.91.197  来自于：中国 广东 广州 电信", false, "14.219.91.197", true},
+		{"ipip v6 text", "当前 IP：240e:3bc:64:f40::1  来自于：中国 广东 广州 电信", true, "240e:3bc:64:f40::1", true},
+		{"labeled v6", "IPv6:240e:3bc:64:f40::1", true, "240e:3bc:64:f40::1", true},
+		{"labeled v4", "IPv4:14.219.91.197", false, "14.219.91.197", true},
+		{"json v4", `{"ip":"14.219.91.197"}`, false, "14.219.91.197", true},
+		{"fakeip rejected", "198.18.0.5", false, "", false},
+		{"private rejected", "192.168.1.1", false, "", false},
+		{"cgnat rejected", "100.64.1.2", false, "", false},
+		{"ula rejected", "fd00::1", true, "", false},
+		{"wrong family", "14.219.91.197", true, "", false},
+		{"no address", "not an ip response", false, "", false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			address, ok := parseEchoAddress(testCase.body, testCase.wantIPv6)
+			if ok != testCase.wantFound {
+				t.Fatalf("found = %v, expected %v (address=%v)", ok, testCase.wantFound, address)
+			}
+			if ok && address.String() != testCase.want {
+				t.Fatalf("address = %v, expected %v", address, testCase.want)
+			}
+		})
+	}
+}
+
+func TestAutoClientSubnetDefaults(t *testing.T) {
+	options, err := normalizeAutoClientSubnetOptions(&option.AutoClientSubnetOptions{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.ipv4Bits != 24 || options.ipv6Bits != 56 {
+		t.Fatalf("unexpected prefix bits: %d/%d", options.ipv4Bits, options.ipv6Bits)
+	}
+	if options.refreshInterval != 10*time.Minute || options.timeout != 3*time.Second {
+		t.Fatalf("unexpected timing: %v/%v", options.refreshInterval, options.timeout)
+	}
+	if !options.useInterfaceFallback {
+		t.Fatal("interface fallback should be enabled by default")
+	}
+	if len(options.providers) == 0 || len(options.stunServers) == 0 || len(options.bootstrapDNS) == 0 {
+		t.Fatal("default probe sources should be populated")
+	}
+}
+
+func TestAutoClientSubnetPrefixSelection(t *testing.T) {
+	manager := &autoClientSubnetManager{}
+	manager.state.Store(&autoClientSubnetState{
+		v4: netip.MustParsePrefix("14.219.91.0/24"),
+		v6: netip.MustParsePrefix("240e:3bc:64:f00::/56"),
+	})
+	v4Message := &mDNS.Msg{Question: []mDNS.Question{{Qtype: mDNS.TypeA}}}
+	if prefix := manager.prefixForMessage(v4Message); prefix.String() != "14.219.91.0/24" {
+		t.Fatalf("A query prefix = %v", prefix)
+	}
+	v6Message := &mDNS.Msg{Question: []mDNS.Question{{Qtype: mDNS.TypeAAAA}}}
+	if prefix := manager.prefixForMessage(v6Message); prefix.String() != "240e:3bc:64:f00::/56" {
+		t.Fatalf("AAAA query prefix = %v", prefix)
+	}
+	// Without an IPv6 prefix the IPv4 prefix is used for AAAA as well.
+	manager.state.Store(&autoClientSubnetState{v4: netip.MustParsePrefix("14.219.91.0/24")})
+	if prefix := manager.prefixForMessage(v6Message); prefix.String() != "14.219.91.0/24" {
+		t.Fatalf("fallback prefix = %v", prefix)
+	}
+	// Without an IPv4 prefix the IPv6 prefix is used for A queries.
+	manager.state.Store(&autoClientSubnetState{v6: netip.MustParsePrefix("240e:3bc:64:f00::/56")})
+	if prefix := manager.prefixForMessage(v4Message); prefix.String() != "240e:3bc:64:f00::/56" {
+		t.Fatalf("fallback prefix = %v", prefix)
+	}
+	manager.state.Store(nil)
+	if prefix := manager.prefixForMessage(v4Message); prefix.IsValid() {
+		t.Fatalf("expected no prefix, got %v", prefix)
+	}
+}
+
+func TestAutoClientSubnetCandidateAcceptance(t *testing.T) {
+	current := netip.MustParsePrefix("14.219.91.0/24")
+	other := netip.MustParsePrefix("14.219.92.0/24")
+	var pending netip.Prefix
+	if next, accepted := acceptAutoClientSubnetCandidate(current, current, 1, &pending); accepted || next != current {
+		t.Fatalf("same prefix should not be accepted as change: %v %v", next, accepted)
+	}
+	// A single voting source is held as pending first, then confirmed.
+	if next, accepted := acceptAutoClientSubnetCandidate(current, other, 1, &pending); accepted || next != current {
+		t.Fatalf("single vote should be pending: %v %v", next, accepted)
+	}
+	if next, accepted := acceptAutoClientSubnetCandidate(current, other, 1, &pending); !accepted || next != other {
+		t.Fatalf("pending candidate should be confirmed on second cycle: %v %v", next, accepted)
+	}
+	// Two agreeing sources are accepted immediately.
+	if next, accepted := acceptAutoClientSubnetCandidate(current, other, 2, &pending); !accepted || next != other {
+		t.Fatalf("two votes should be accepted immediately: %v %v", next, accepted)
+	}
+}
+
+func TestParseSTUNMappedAddress(t *testing.T) {
+	var transactionID [12]byte
+	for index := range transactionID {
+		transactionID[index] = byte(index + 1)
+	}
+	const magic = uint32(0x2112A442)
+	const port = 51688
+	response := make([]byte, 20+4+8)
+	binary.BigEndian.PutUint16(response[0:2], 0x0101)
+	binary.BigEndian.PutUint16(response[2:4], 12)
+	binary.BigEndian.PutUint32(response[4:8], magic)
+	copy(response[8:20], transactionID[:])
+	binary.BigEndian.PutUint16(response[20:22], 0x0020)
+	binary.BigEndian.PutUint16(response[22:24], 8)
+	response[24] = 0
+	response[25] = 0x01
+	binary.BigEndian.PutUint16(response[26:28], uint16(port)^0x2112)
+	address := netip.MustParseAddr("14.219.91.197").As4()
+	response[28] = address[0] ^ 0x21
+	response[29] = address[1] ^ 0x12
+	response[30] = address[2] ^ 0xa4
+	response[31] = address[3] ^ 0x42
+	mapped, ok := parseSTUNMappedAddress(response, transactionID)
+	if !ok || mapped != netip.MustParseAddr("14.219.91.197") {
+		t.Fatalf("mapped = %v, ok = %v", mapped, ok)
+	}
+	response[4] ^= 0xff
+	if _, ok := parseSTUNMappedAddress(response, transactionID); ok {
+		t.Fatal("corrupted response should not parse")
+	}
+}
+
+func TestParseBootstrapAndStunServer(t *testing.T) {
+	bootstrap, err := parseBootstrapServer("223.5.5.5")
+	if err != nil || bootstrap.String() != "223.5.5.5:53" {
+		t.Fatalf("bootstrap = %v, err = %v", bootstrap, err)
+	}
+	bootstrap, err = parseBootstrapServer("119.29.29.29:5353")
+	if err != nil || bootstrap.String() != "119.29.29.29:5353" {
+		t.Fatalf("bootstrap = %v, err = %v", bootstrap, err)
+	}
+	if _, err = parseBootstrapServer("dns.example.com"); err == nil {
+		t.Fatal("bootstrap DNS hostname should be rejected")
+	}
+	stun, err := parseStunServerAddress("stun.example.com")
+	if err != nil || stun.host != "stun.example.com" || stun.port != 3478 {
+		t.Fatalf("stun = %v, err = %v", stun, err)
+	}
+	stun, err = parseStunServerAddress("stun.example.com:19302")
+	if err != nil || stun.port != 19302 {
+		t.Fatalf("stun = %v, err = %v", stun, err)
+	}
+}
+
+func TestClientResolveClientSubnetPriority(t *testing.T) {
+	manager := &autoClientSubnetManager{}
+	manager.state.Store(&autoClientSubnetState{v4: netip.MustParsePrefix("14.219.91.0/24")})
+	client := &Client{autoClientSubnet: manager}
+	message := &mDNS.Msg{Question: []mDNS.Question{{Qtype: mDNS.TypeA}}}
+	if prefix := client.resolveClientSubnet(message, adapter.DNSQueryOptions{}); prefix.String() != "14.219.91.0/24" {
+		t.Fatalf("auto prefix = %v", prefix)
+	}
+	static := netip.MustParsePrefix("1.2.3.0/24")
+	options := adapter.DNSQueryOptions{}
+	options.ClientSubnet = static
+	if prefix := client.resolveClientSubnet(message, options); prefix != static {
+		t.Fatalf("explicit rule subnet should win: %v", prefix)
+	}
+	options = adapter.DNSQueryOptions{}
+	options.RemoveClientSubnet = true
+	if prefix := client.resolveClientSubnet(message, options); prefix.IsValid() {
+		t.Fatalf("remove_client_subnet should win: %v", prefix)
+	}
+}
