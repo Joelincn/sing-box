@@ -63,17 +63,33 @@ func (o DNSOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error)
 }
 
 type DNSClientOptions struct {
-	Strategy         DomainStrategy        `json:"strategy,omitempty"`
-	Timeout          badoption.Duration    `json:"timeout,omitempty"`
-	DisableCache     bool                  `json:"disable_cache,omitempty"`
-	DisableExpire    bool                  `json:"disable_expire,omitempty"`
-	IndependentCache bool                  `json:"independent_cache,omitempty" schema:"omit"`
-	RoundRobinCache  bool                  `json:"round_robin_cache,omitempty"`
-	CacheCapacity    uint32                `json:"cache_capacity,omitempty"`
-	MinCacheTTL      uint32                `json:"min_cache_ttl,omitempty"`
-	MaxCacheTTL      uint32                `json:"max_cache_ttl,omitempty"`
-	Optimistic       *OptimisticDNSOptions `json:"optimistic,omitempty"`
-	ClientSubnet     *badoption.Prefixable `json:"client_subnet,omitempty"`
+	Strategy         DomainStrategy           `json:"strategy,omitempty"`
+	Timeout          badoption.Duration       `json:"timeout,omitempty"`
+	DisableCache     bool                     `json:"disable_cache,omitempty"`
+	DisableExpire    bool                     `json:"disable_expire,omitempty"`
+	IndependentCache bool                     `json:"independent_cache,omitempty" schema:"omit"`
+	RoundRobinCache  bool                     `json:"round_robin_cache,omitempty"`
+	CacheCapacity    uint32                   `json:"cache_capacity,omitempty"`
+	MinCacheTTL      uint32                   `json:"min_cache_ttl,omitempty"`
+	MaxCacheTTL      uint32                   `json:"max_cache_ttl,omitempty"`
+	Optimistic       *OptimisticDNSOptions    `json:"optimistic,omitempty"`
+	ClientSubnet     *badoption.Prefixable    `json:"client_subnet,omitempty"`
+	AutoClientSubnet *AutoClientSubnetOptions `json:"auto_client_subnet,omitempty"`
+}
+
+// AutoClientSubnetOptions detects the public egress address of the underlying
+// network at startup and periodically, then uses its masked prefix as the
+// default EDNS Client Subnet for every DNS query.
+type AutoClientSubnetOptions struct {
+	Enabled              bool                       `json:"enabled,omitempty"`
+	IPv4Prefix           uint8                      `json:"ipv4_prefix,omitempty"`
+	IPv6Prefix           uint8                      `json:"ipv6_prefix,omitempty"`
+	RefreshInterval      badoption.Duration         `json:"refresh_interval,omitempty"`
+	Timeout              badoption.Duration         `json:"timeout,omitempty"`
+	Providers            badoption.Listable[string] `json:"providers,omitempty"`
+	STUNServers          badoption.Listable[string] `json:"stun_servers,omitempty"`
+	BootstrapDNS         badoption.Listable[string] `json:"bootstrap_dns,omitempty"`
+	UseInterfaceFallback *bool                      `json:"use_interface_fallback,omitempty"`
 }
 
 type _OptimisticDNSOptions struct {
