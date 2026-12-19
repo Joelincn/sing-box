@@ -510,3 +510,17 @@ urltest: connect retry failed after 4 attempts: <err>
   `ipv4=14.219.91.0/24 ipv6=240e:3bc:64:f00::/56`，DNS 查询携带 ECS 正确到达测试服务器；
   多个 provider 成功（myip.ipip.net / ifconfig.me / icanhazip.com / ipinfo.io），
   `api.ipify.org` 在本地线路被拒连接，`ip.sb` 响应解析失败，已自动由其它来源投票完成。
+
+## 十八、beta.2 基线升级（2026-12-19）
+
+- 新基线：`v1.15.0-beta.2-reF1nd` = `33ab127b4`（上游 `reF1nd-testing` 强推后）
+- 旧基线：`v1.15.0-beta.1-reF1nd` = `6b91b2e45`
+- 同步方式：`git rebase --onto v1.15.0-beta.2-reF1nd v1.15.0-beta.1-reF1nd mustang`
+- 重放 **30 个补丁提交**；冲突 4 处：
+  - `constant/proxy.go`：mieru 与 IKEv2/SSTP 的分支插入位置重叠，保留双方（`VPNIKEv2`/`VPNSSTP` + `Mieru`）
+  - `protocol/group/loadbalance.go`：`LoadBalanceGroup` 字段冲突（上游新增 `selectPreMatchFn`/`commitCandidateFn`），保留双方及 exclude/interrupt 字段
+  - `route/conn.go`：import 冲突，保留 `adapter/endpoint` 与 `common/connectretry`
+  - 上游删除 `docs/configuration/dns/server/group*.md`、`docs/configuration/outbound/loadbalance*.md`，对应文档修改随上游删除
+- 备份 tag：`mustang-pre-beta2` -> 旧版本 `de50874b0`
+- 验证：`go build ./...`（除既有 boxdd linkname 问题）、`go test ./dns/... ./protocol/group/... ./protocol/mieru/... ./protocol/sudoku/... ./route/... ./common/entryfailover/... ./common/connectretry/... ./common/urltest/... ./option/...` 全部通过
+- SFA 壳：`shell_ref=reF1nd-testing`（`1.15.0-beta.2-reF1nd`，Go 1.27.5）
