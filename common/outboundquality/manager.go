@@ -3,6 +3,7 @@ package outboundquality
 import (
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +27,7 @@ type Manager struct {
 	samples        map[string][]sample
 	listeners      map[uint64]func(tag string)
 	nextListenerID uint64
+	version        atomic.Uint64
 }
 
 func NewManager() *Manager {
@@ -51,6 +53,7 @@ func (m *Manager) Record(tag string, bytes uint64, duration time.Duration) {
 	}
 	list = append(list, sample{time: now, bytes: bytes, duration: duration})
 	m.samples[tag] = list
+	m.version.Add(1)
 	if len(m.listeners) > 0 {
 		listeners := make([]func(string), 0, len(m.listeners))
 		for _, fn := range m.listeners {
@@ -63,6 +66,15 @@ func (m *Manager) Record(tag string, bytes uint64, duration time.Duration) {
 		return
 	}
 	m.access.Unlock()
+}
+
+// Version increases whenever a sample is recorded. Group filters use it to
+// invalidate their cached degraded sets without polling every sample.
+func (m *Manager) Version() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.version.Load()
 }
 
 // Stats returns the median goodput in Mbps and the number of qualifying

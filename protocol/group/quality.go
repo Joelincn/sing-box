@@ -3,6 +3,7 @@ package group
 import (
 	"context"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -32,6 +33,12 @@ type qualityFilter struct {
 	minSamples        int
 	minSampleBytes    uint64
 	minSampleDuration time.Duration
+
+	access        sync.Mutex
+	cacheValid    bool
+	cacheVersion  uint64
+	cacheTags     []string
+	cacheDegraded map[string]bool
 }
 
 func newQualityFilter(ctx context.Context, options *option.GroupQualityOptions) *qualityFilter {
@@ -81,11 +88,50 @@ func (q *qualityFilter) Enabled() bool {
 
 // degradedSet returns leaf tags whose passive median goodput is below the
 // configured thresholds. Nested groups are intentionally skipped here because
-// their own selection already applies leaf quality.
+// their own selection already applies leaf quality. The result is cached until
+// a new sample arrives or the member list changes, keeping per-connection
+// selection cheap on large node sets.
 func (q *qualityFilter) degradedSet(members []adapter.Outbound) map[string]bool {
 	if !q.Enabled() {
 		return nil
 	}
+	version := q.manager.Version()
+	q.access.Lock()
+	defer q.access.Unlock()
+	if q.cacheValid && q.cacheVersion == version && sameMemberTags(q.cacheTags, members) {
+		return q.cacheDegraded
+	}
+	degraded := q.computeDegradedSet(members)
+	tags := make([]string, len(members))
+	for i, member := range members {
+		if member != nil {
+			tags[i] = member.Tag()
+		}
+	}
+	q.cacheValid = true
+	q.cacheVersion = version
+	q.cacheTags = tags
+	q.cacheDegraded = degraded
+	return degraded
+}
+
+func sameMemberTags(cachedTags []string, members []adapter.Outbound) bool {
+	if len(cachedTags) != len(members) {
+		return false
+	}
+	for i, member := range members {
+		if member == nil {
+			if cachedTags[i] != "" {
+				return false
+			}
+		} else if cachedTags[i] != member.Tag() {
+			return false
+		}
+	}
+	return true
+}
+
+func (q *qualityFilter) computeDegradedSet(members []adapter.Outbound) map[string]bool {
 	now := time.Now()
 	rates := make(map[string]float64)
 	for _, member := range members {
