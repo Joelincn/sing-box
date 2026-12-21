@@ -167,3 +167,16 @@ func TestURLTestQualityNonFallbackMinDelay(t *testing.T) {
 	require.True(t, ok)
 	require.Same(t, other, selected)
 }
+
+func TestQualityFilterCacheRefreshesOnSampleAndMembers(t *testing.T) {
+	manager := outboundquality.NewManager()
+	slow := &preMatchTestOutbound{tag: "slow"}
+	recordQualityMbps(manager, "slow", 1, 2)
+	filter := newTestQualityFilter(manager)
+	require.False(t, filter.degradedSet([]adapter.Outbound{slow})["slow"])
+	recordQualityMbps(manager, "slow", 1, 1)
+	require.True(t, filter.degradedSet([]adapter.Outbound{slow})["slow"])
+	// Member list changes must not reuse the previous cache blindly.
+	fast := &preMatchTestOutbound{tag: "fast"}
+	require.True(t, filter.degradedSet([]adapter.Outbound{slow, fast})["slow"])
+}

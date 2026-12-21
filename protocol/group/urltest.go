@@ -477,7 +477,9 @@ func (g *URLTestGroup) onQualitySample(tag string) {
 		if g.closed.Load() {
 			return
 		}
-		g.performUpdateCheck()
+		if g.performUpdateCheck() {
+			g.history.NotifyUpdated()
+		}
 	})
 }
 
