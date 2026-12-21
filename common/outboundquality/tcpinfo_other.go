@@ -2,8 +2,17 @@
 
 package outboundquality
 
-import "net"
+import (
+	"net"
+	"time"
+)
 
-func tcpInfoBytes(conn net.Conn) (uint64, bool) {
-	return 0, false
+type tcpInfoMetrics struct {
+	Bytes           uint64
+	LastDataSentAge time.Duration
+	LastDataRecvAge time.Duration
+}
+
+func readTCPInfoMetrics(conn net.Conn) (tcpInfoMetrics, bool) {
+	return tcpInfoMetrics{}, false
 }

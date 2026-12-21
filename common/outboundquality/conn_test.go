@@ -49,3 +49,29 @@ func TestConnRecordsTCPInfoOnClose(t *testing.T) {
 		t.Fatalf("median goodput = %v, want > 0", median)
 	}
 }
+
+func TestConnActiveDurationSubtractsTrailingIdle(t *testing.T) {
+	now := time.Now()
+	conn := &Conn{createdAt: now.Add(-10 * time.Second)}
+	if got := conn.activeDuration(now, tcpInfoMetrics{
+		LastDataSentAge: 10 * time.Second,
+		LastDataRecvAge: 9 * time.Second,
+	}); got != time.Second {
+		t.Fatalf("active duration = %v, want 1s", got)
+	}
+	// A download with a request sent at connect time and data arriving until
+	// close should stay near the full connection uptime.
+	if got := conn.activeDuration(now, tcpInfoMetrics{
+		LastDataSentAge: 10 * time.Second,
+		LastDataRecvAge: 20 * time.Millisecond,
+	}); got < 9*time.Second || got > 10*time.Second {
+		t.Fatalf("active duration = %v, want ~9.98s", got)
+	}
+	// Unset/overflowed kernel timestamp is ignored.
+	if got := conn.activeDuration(now, tcpInfoMetrics{
+		LastDataSentAge: 20 * 24 * time.Hour,
+		LastDataRecvAge: 0,
+	}); got != 10*time.Second {
+		t.Fatalf("active duration = %v, want 10s", got)
+	}
+}
