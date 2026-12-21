@@ -16,6 +16,7 @@ type URLTestOutboundOptions struct {
 	IdleTimeout               badoption.Duration     `json:"idle_timeout,omitempty"`
 	InterruptExistConnections bool                   `json:"interrupt_exist_connections,omitempty"`
 	Fallback                  URLTestFallbackOptions `json:"fallback,omitempty"`
+	Quality                   *GroupQualityOptions   `json:"quality,omitempty"`
 }
 
 type GroupCommonOption struct {
@@ -41,6 +42,20 @@ type LoadBalanceOutboundOptions struct {
 	ExcludeThreshold          int                       `json:"exclude_threshold,omitempty"`
 	InterruptExistConnections bool                      `json:"interrupt_exist_connections,omitempty"`
 	InterruptExclude          []InterruptExcludeOptions `json:"interrupt_exclude,omitempty"`
+	Quality                   *GroupQualityOptions      `json:"quality,omitempty"`
+}
+
+// GroupQualityOptions configures passive TCP throughput health screening.
+// Samples come from real traffic on leaf outbounds (kernel TCP_INFO read at
+// connection close); no active probes or extra traffic are generated.
+type GroupQualityOptions struct {
+	Enabled           bool               `json:"enabled,omitempty"`
+	MinGoodputMbps    *float64           `json:"min_goodput_mbps,omitempty"`
+	RelativeFloor     *float64           `json:"relative_floor,omitempty"`
+	Window            badoption.Duration `json:"window,omitempty"`
+	MinSamples        int                `json:"min_samples,omitempty"`
+	MinSampleBytes    uint64             `json:"min_sample_bytes,omitempty"`
+	MinSampleDuration badoption.Duration `json:"min_sample_duration,omitempty"`
 }
 
 type InterruptExcludeOptions struct {

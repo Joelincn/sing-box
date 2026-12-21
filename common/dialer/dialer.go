@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/outboundquality"
 	"github.com/sagernet/sing-box/common/udpgso"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
@@ -43,14 +44,20 @@ func New(ctx context.Context, options option.DialerOptions, remoteIsDomain bool)
 }
 
 // NewOutbound creates the dialer used for an outbound server address. Unlike
-// New, it opts into the entry failover pool.
-func NewOutbound(ctx context.Context, options option.DialerOptions, remoteIsDomain bool) (N.Dialer, error) {
-	return NewWithOptions(Options{
+// New, it opts into the entry failover pool and passive throughput sampling for
+// the given outbound tag.
+func NewOutbound(ctx context.Context, tag string, options option.DialerOptions, remoteIsDomain bool) (N.Dialer, error) {
+	outboundDialer, err := NewWithOptions(Options{
 		Context:        ctx,
 		Options:        options,
 		RemoteIsDomain: remoteIsDomain,
 		EntryFailover:  true,
 	})
+	if err != nil {
+		return nil, err
+	}
+	qualityManager := service.FromContext[*outboundquality.Manager](ctx)
+	return newQualityDialer(outboundDialer, qualityManager, tag), nil
 }
 
 func NewWithOptions(options Options) (N.Dialer, error) {

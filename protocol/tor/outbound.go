@@ -80,7 +80,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		startConf.ProcessCreator = nil
 		startConf.UseEmbeddedControlConn = false
 	}
-	outboundDialer, err := dialer.NewOutbound(ctx, options.DialerOptions, false)
+	outboundDialer, err := dialer.NewOutbound(ctx, tag, options.DialerOptions, false)
 	if err != nil {
 		return nil, err
 	}

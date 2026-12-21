@@ -24,6 +24,7 @@ import (
 	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/leakcheck"
 	"github.com/sagernet/sing-box/common/netns"
+	"github.com/sagernet/sing-box/common/outboundquality"
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
@@ -193,6 +194,9 @@ func New(options Options) (instance *Box, err error) {
 	})
 	if service.PtrFromContext[urltest.HistoryStorage](ctx) == nil {
 		ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
+	}
+	if service.FromContext[*outboundquality.Manager](ctx) == nil {
+		service.MustRegister[*outboundquality.Manager](ctx, outboundquality.NewManager())
 	}
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
 	var defaultLogWriter io.Writer

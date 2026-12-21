@@ -45,7 +45,7 @@ type Outbound struct {
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanOutboundOptions) (adapter.Outbound, error) {
-	outboundDialer, err := dialer.NewOutbound(ctx, options.DialerOptions, options.ServerIsDomain())
+	outboundDialer, err := dialer.NewOutbound(ctx, tag, options.DialerOptions, options.ServerIsDomain())
 	if err != nil {
 		return nil, err
 	}
