@@ -7,46 +7,22 @@ import (
 	"time"
 )
 
-// Conn wraps the outbound server TCP connection. It only records first/last
-// payload activity timestamps (two atomics per Read/Write call, no per-byte
-// counting) and reads kernel TCP_INFO once on Close before delegating to the
-// underlying connection.
+// Conn wraps the outbound server TCP connection. It records no per-packet data:
+// only the connection creation time, and once on Close it reads kernel
+// TCP_INFO to get payload bytes and the age of the last data activity.
 type Conn struct {
 	net.Conn
-	manager       *Manager
-	tag           string
-	firstActivity atomic.Int64
-	lastActivity  atomic.Int64
-	closed        atomic.Bool
+	manager   *Manager
+	tag       string
+	createdAt time.Time
+	closed    atomic.Bool
 }
 
 func NewConn(conn net.Conn, manager *Manager, tag string) net.Conn {
 	if manager == nil || tag == "" {
 		return conn
 	}
-	return &Conn{Conn: conn, manager: manager, tag: tag}
-}
-
-func (c *Conn) touch() {
-	now := time.Now().UnixNano()
-	c.lastActivity.Store(now)
-	c.firstActivity.CompareAndSwap(0, now)
-}
-
-func (c *Conn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 {
-		c.touch()
-	}
-	return n, err
-}
-
-func (c *Conn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	if n > 0 {
-		c.touch()
-	}
-	return n, err
+	return &Conn{Conn: conn, manager: manager, tag: tag, createdAt: time.Now()}
 }
 
 func (c *Conn) Close() error {
@@ -57,17 +33,44 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) record() {
-	first := c.firstActivity.Load()
-	last := c.lastActivity.Load()
-	if first == 0 || last <= first {
+	metrics, ok := readTCPInfoMetrics(c.Conn)
+	if !ok || metrics.Bytes == 0 {
 		return
 	}
-	duration := time.Duration(last - first)
-	bytes, ok := tcpInfoBytes(c.Conn)
-	if !ok || bytes == 0 {
+	activeDuration := c.activeDuration(time.Now(), metrics)
+	if activeDuration <= 0 {
 		return
 	}
-	c.manager.Record(c.tag, bytes, duration)
+	c.manager.Record(c.tag, metrics.Bytes, activeDuration)
+}
+
+func (c *Conn) activeDuration(now time.Time, metrics tcpInfoMetrics) time.Duration {
+	uptime := now.Sub(c.createdAt)
+	if uptime <= 0 {
+		return 0
+	}
+	// Last_data_sent / Last_data_recv are milliseconds since last data in
+	// either direction. Ignore a stale field that cannot belong to this
+	// connection (e.g. an unset kernel timestamp), and use the more recent
+	// direction to subtract trailing idle time.
+	const timestampTolerance = time.Second
+	lastActivityAge := time.Duration(-1)
+	for _, age := range []time.Duration{metrics.LastDataSentAge, metrics.LastDataRecvAge} {
+		if age < 0 || age > uptime+timestampTolerance {
+			continue
+		}
+		if lastActivityAge < 0 || age < lastActivityAge {
+			lastActivityAge = age
+		}
+	}
+	activeDuration := uptime
+	if lastActivityAge >= 0 {
+		activeDuration -= lastActivityAge
+	}
+	if activeDuration < 0 {
+		return 0
+	}
+	return activeDuration
 }
 
 // Preserve the sing-box upstream unwrapping chain so TLS/transport wrappers

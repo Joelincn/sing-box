@@ -5,16 +5,26 @@ package outboundquality
 import (
 	"net"
 	"syscall"
+	"time"
 
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/sys/unix"
 )
 
-// tcpInfoBytes returns the kernel-reported payload bytes (both directions) of
-// the TCP socket. bytes_acked/bytes_received count stream bytes, so this is a
-// good measure of sustained link throughput without a per-byte data-path
-// counter.
-func tcpInfoBytes(conn net.Conn) (uint64, bool) {
+type tcpInfoMetrics struct {
+	// Bytes is the kernel-reported payload bytes (both directions).
+	Bytes uint64
+	// LastDataSentAge and LastDataRecvAge are elapsed times since the last
+	// data segment was sent or received, as reported by TCP_INFO.
+	LastDataSentAge time.Duration
+	LastDataRecvAge time.Duration
+}
+
+// tcpInfoMetrics reads the kernel TCP_INFO once. bytes_acked/bytes_received
+// count stream bytes without a per-byte data-path counter, and the last data
+// ages let us subtract trailing idle time so keep-alive connections do not
+// look slow.
+func readTCPInfoMetrics(conn net.Conn) (tcpInfoMetrics, bool) {
 	var syscallConn syscall.Conn
 	if sc, loaded := conn.(syscall.Conn); loaded {
 		syscallConn = sc
@@ -22,26 +32,30 @@ func tcpInfoBytes(conn net.Conn) (uint64, bool) {
 		syscallConn = tcpConn
 	}
 	if syscallConn == nil {
-		return 0, false
+		return tcpInfoMetrics{}, false
 	}
 	rawConn, err := syscallConn.SyscallConn()
 	if err != nil {
-		return 0, false
+		return tcpInfoMetrics{}, false
 	}
 	var (
-		bytes uint64
-		ok    bool
+		metrics tcpInfoMetrics
+		ok      bool
 	)
 	controlErr := rawConn.Control(func(fd uintptr) {
 		info, infoErr := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
 		if infoErr != nil || info == nil {
 			return
 		}
-		bytes = info.Bytes_acked + info.Bytes_received
+		metrics = tcpInfoMetrics{
+			Bytes:           info.Bytes_acked + info.Bytes_received,
+			LastDataSentAge: time.Duration(info.Last_data_sent) * time.Millisecond,
+			LastDataRecvAge: time.Duration(info.Last_data_recv) * time.Millisecond,
+		}
 		ok = true
 	})
 	if controlErr != nil {
-		return 0, false
+		return tcpInfoMetrics{}, false
 	}
-	return bytes, ok
+	return metrics, ok
 }
