@@ -42,7 +42,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.H3CongestionControl != "" && http.NewHTTP3Client == nil {
 		return nil, E.New("h3_congestion_control requires QUIC support in this build")
 	}
-	outboundDialer, err := dialer.NewOutbound(ctx, options.DialerOptions, options.ServerIsDomain())
+	outboundDialer, err := dialer.NewOutbound(ctx, tag, options.DialerOptions, options.ServerIsDomain())
 	if err != nil {
 		return nil, err
 	}

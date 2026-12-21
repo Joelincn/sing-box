@@ -70,6 +70,7 @@ type LoadBalance struct {
 	excludeThreshold    int
 	interruptExistConns bool
 	interruptExcluder   *interruptExcluder
+	quality             *qualityFilter
 	providerAccess      sync.Mutex
 	providerUpdateCheck providerUpdateCheckScheduler
 
@@ -114,6 +115,7 @@ func NewLoadBalance(ctx context.Context, router adapter.Router, logger log.Conte
 
 		excludeThreshold:    options.ExcludeThreshold,
 		interruptExistConns: options.InterruptExistConnections,
+		quality:             newQualityFilter(ctx, options.Quality),
 
 		provider:       service.FromContext[adapter.ProviderManager](ctx),
 		providers:      make(map[string]adapter.Provider),
@@ -195,7 +197,7 @@ func (s *LoadBalance) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 		s.tags = append(s.tags, detour.Tag())
 		outbounds = append(outbounds, detour)
 	}
-	group, err := NewLoadBalanceGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.idleTimeout, s.ttl, s.strategy, s.excludeThreshold, s.interruptExistConns, s.interruptExcluder)
+	group, err := NewLoadBalanceGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.idleTimeout, s.ttl, s.strategy, s.excludeThreshold, s.interruptExistConns, s.interruptExcluder, s.quality)
 	if err != nil {
 		return err
 	}
@@ -527,9 +529,10 @@ type LoadBalanceGroup struct {
 	interruptExcluder   *interruptExcluder
 	connAccess          sync.Mutex
 	trackedConns        map[string]map[io.Closer]struct{}
+	quality             *qualityFilter
 }
 
-func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, idleTimeout time.Duration, ttl time.Duration, strategy string, excludeThreshold int, interruptExistConns bool, interruptExcluder *interruptExcluder) (*LoadBalanceGroup, error) {
+func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, idleTimeout time.Duration, ttl time.Duration, strategy string, excludeThreshold int, interruptExistConns bool, interruptExcluder *interruptExcluder, quality *qualityFilter) (*LoadBalanceGroup, error) {
 	if interval == 0 {
 		interval = C.DefaultURLTestInterval
 	}
@@ -571,6 +574,7 @@ func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundMa
 		interruptExistConns: interruptExistConns,
 		interruptExcluder:   interruptExcluder,
 		trackedConns:        make(map[string]map[io.Closer]struct{}),
+		quality:             quality,
 	}
 	loadBalanceGroup.storeOutbounds(outbounds)
 	switch strategy {
@@ -1016,6 +1020,15 @@ func (g *LoadBalanceGroup) aliveForMetadata(proxy adapter.Outbound, metadata *ad
 	return g.aliveForTestURL(proxy, metadataNetwork(metadata), make(map[string]bool))
 }
 
+// qualityDegradedSet returns leaf tags degraded by passive throughput samples
+// for this selection. Quality is only measured on TCP leaf connections.
+func (g *LoadBalanceGroup) qualityDegradedSet(outbounds []adapter.Outbound, metadata *adapter.InboundContext) map[string]bool {
+	if g.quality == nil || metadataNetwork(metadata) != N.NetworkTCP {
+		return nil
+	}
+	return g.quality.degradedSet(outbounds)
+}
+
 func (g *LoadBalanceGroup) nextFallback(outbounds []adapter.Outbound, metadata *adapter.InboundContext, touch bool, matcher outboundMatcher) adapter.Outbound {
 	g.fallbackAccess.Lock()
 	defer g.fallbackAccess.Unlock()
@@ -1119,21 +1132,32 @@ func strategyRoundRobin(g *LoadBalanceGroup, url string) strategyFn {
 		defer idxMutex.Unlock()
 
 		outbounds := g.loadOutbounds()
-		i := 0
 		length := len(outbounds)
+		if length == 0 {
+			return nil
+		}
+		degraded := g.qualityDegradedSet(outbounds, metadata)
 
-		for ; i < length; i++ {
-			id := (idx + i) % length
-			proxy := outbounds[id]
-			if g.aliveForMetadata(proxy, metadata) {
-				i++
+		for attempt := 0; attempt < 2; attempt++ {
+			for i := 0; i < length; i++ {
+				id := (idx + i) % length
+				proxy := outbounds[id]
+				if !g.aliveForMetadata(proxy, metadata) {
+					continue
+				}
+				if attempt == 0 && degraded[proxy.Tag()] {
+					continue
+				}
 				if matcher != nil && !matcher(proxy) {
 					return nil
 				}
 				if touch {
-					idx = (idx + i) % length
+					idx = (idx + i + 1) % length
 				}
 				return proxy
+			}
+			if len(degraded) == 0 {
+				break
 			}
 		}
 
@@ -1151,25 +1175,43 @@ func strategyConsistentHashing(g *LoadBalanceGroup, url string) strategyFn {
 			return nil
 		}
 		buckets := int32(len(outbounds))
-		for i := 0; i < maxRetry; i, key = i+1, key+1 {
-			idx := jumpHash(key, buckets)
-			proxy := outbounds[idx]
-			if g.aliveForMetadata(proxy, metadata) {
-				if matcher != nil && !matcher(proxy) {
-					return nil
+		degraded := g.qualityDegradedSet(outbounds, metadata)
+		tryHash := func(allowDegraded bool) adapter.Outbound {
+			attemptKey := key
+			for i := 0; i < maxRetry; i++ {
+				proxy := outbounds[jumpHash(attemptKey, buckets)]
+				if g.aliveForMetadata(proxy, metadata) && (allowDegraded || !degraded[proxy.Tag()]) {
+					return proxy
 				}
-				return proxy
+				attemptKey++
+			}
+			return nil
+		}
+		tryScan := func(allowDegraded bool) adapter.Outbound {
+			for _, proxy := range outbounds {
+				if g.aliveForMetadata(proxy, metadata) && (allowDegraded || !degraded[proxy.Tag()]) {
+					return proxy
+				}
+			}
+			return nil
+		}
+		var proxy adapter.Outbound
+		for _, allowDegraded := range []bool{false, true} {
+			if proxy = tryHash(allowDegraded); proxy == nil {
+				proxy = tryScan(allowDegraded)
+			}
+			if proxy != nil {
+				break
+			}
+			if len(degraded) == 0 {
+				break
 			}
 		}
-
-		// when availability is poor, traverse the entire list to get the available nodes
-		for _, proxy := range outbounds {
-			if g.aliveForMetadata(proxy, metadata) {
-				if matcher != nil && !matcher(proxy) {
-					return nil
-				}
-				return proxy
+		if proxy != nil {
+			if matcher != nil && !matcher(proxy) {
+				return nil
 			}
+			return proxy
 		}
 
 		return g.nextFallback(outbounds, metadata, touch, matcher)
@@ -1203,6 +1245,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 			return nil, adapter.PreMatchContinue
 		}
 		key := hash.Hash(getKeyWithSrcAndDst(metadata))
+		degraded := g.qualityDegradedSet(outbounds, metadata)
 		shouldPersist := func(selected adapter.Outbound, action adapter.PreMatchAction) bool {
 			if action == adapter.PreMatchReject {
 				return false
@@ -1215,7 +1258,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 			return selected != nil || action == adapter.PreMatchContinue
 		}
 		if cachedTag, has := lruCache.Peek(key); has {
-			if candidate := findOutboundByTag(outbounds, cachedTag); candidate != nil && g.aliveForMetadata(candidate, metadata) {
+			if candidate := findOutboundByTag(outbounds, cachedTag); candidate != nil && g.aliveForMetadata(candidate, metadata) && !degraded[candidate.Tag()] {
 				selected, action := selectOutbound(candidate)
 				if shouldPersist(selected, action) {
 					lruCache.Get(key)
@@ -1237,18 +1280,31 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 		if !validMapping {
 			attempts = maxRetry
 		}
-		for range attempts {
-			proxy := outbounds[selectIndex(key, length)]
-			if g.aliveForMetadata(proxy, metadata) {
+		for pass := 0; pass < 2; pass++ {
+			if pass == 1 && len(degraded) == 0 {
+				break
+			}
+			for range attempts {
+				proxy := outbounds[selectIndex(key, length)]
+				if !g.aliveForMetadata(proxy, metadata) {
+					continue
+				}
+				if pass == 0 && degraded[proxy.Tag()] {
+					continue
+				}
 				selected, action := selectOutbound(proxy)
 				if shouldPersist(selected, action) {
 					lruCache.Add(key, proxy.Tag())
 				}
 				return selected, action
 			}
-		}
-		for _, proxy := range outbounds {
-			if g.aliveForMetadata(proxy, metadata) {
+			for _, proxy := range outbounds {
+				if !g.aliveForMetadata(proxy, metadata) {
+					continue
+				}
+				if pass == 0 && degraded[proxy.Tag()] {
+					continue
+				}
 				selected, action := selectOutbound(proxy)
 				if shouldPersist(selected, action) {
 					lruCache.Add(key, proxy.Tag())
@@ -1282,8 +1338,9 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 			return nil
 		}
 		key := hash.Hash(getKeyWithSrcAndDst(metadata))
+		degraded := g.qualityDegradedSet(outbounds, metadata)
 		if cachedTag, has := lruCache.Peek(key); has {
-			if cached := findOutboundByTag(outbounds, cachedTag); cached != nil && g.aliveForMetadata(cached, metadata) {
+			if cached := findOutboundByTag(outbounds, cachedTag); cached != nil && g.aliveForMetadata(cached, metadata) && !degraded[cached.Tag()] {
 				if cached != preferred {
 					return nil
 				}
@@ -1330,6 +1387,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 		if length == 0 {
 			return nil
 		}
+		degraded := g.qualityDegradedSet(outbounds, metadata)
 		var (
 			cachedTag string
 			has       bool
@@ -1344,7 +1402,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 			candidate = findOutboundByTag(outbounds, cachedTag)
 		}
 		validMapping := candidate != nil
-		if validMapping && g.aliveForMetadata(candidate, metadata) {
+		if validMapping && g.aliveForMetadata(candidate, metadata) && !degraded[candidate.Tag()] {
 			matched := matcher == nil || matcher(candidate)
 			if matcher != nil && touch {
 				lruCache.Get(key)
@@ -1359,9 +1417,18 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 		if !validMapping {
 			attempts = maxRetry
 		}
-		for range attempts {
-			proxy := outbounds[selectIndex(key, length)]
-			if g.aliveForMetadata(proxy, metadata) {
+		for pass := 0; pass < 2; pass++ {
+			if pass == 1 && len(degraded) == 0 {
+				break
+			}
+			for range attempts {
+				proxy := outbounds[selectIndex(key, length)]
+				if !g.aliveForMetadata(proxy, metadata) {
+					continue
+				}
+				if pass == 0 && degraded[proxy.Tag()] {
+					continue
+				}
 				matched := matcher == nil || matcher(proxy)
 				if touch {
 					lruCache.Add(key, proxy.Tag())
@@ -1371,11 +1438,15 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 				}
 				return proxy
 			}
-		}
 
-		// When availability is poor, scan all members before falling back.
-		for _, proxy := range outbounds {
-			if g.aliveForMetadata(proxy, metadata) {
+			// When availability is poor, scan all members before falling back.
+			for _, proxy := range outbounds {
+				if !g.aliveForMetadata(proxy, metadata) {
+					continue
+				}
+				if pass == 0 && degraded[proxy.Tag()] {
+					continue
+				}
 				matched := matcher == nil || matcher(proxy)
 				if touch {
 					lruCache.Add(key, proxy.Tag())

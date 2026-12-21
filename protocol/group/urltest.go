@@ -49,6 +49,7 @@ type URLTest struct {
 	tolerance                    uint16
 	idleTimeout                  time.Duration
 	fallback                     URLTestFallback
+	quality                      *qualityFilter
 	group                        *URLTestGroup
 	checkAccess                  sync.Mutex
 	interruptExternalConnections bool
@@ -86,6 +87,7 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		tolerance:                    options.Tolerance,
 		idleTimeout:                  time.Duration(options.IdleTimeout),
 		interruptExternalConnections: options.InterruptExistConnections,
+		quality:                      newQualityFilter(ctx, options.Quality),
 
 		provider:       service.FromContext[adapter.ProviderManager](ctx),
 		providers:      make(map[string]adapter.Provider),
@@ -158,7 +160,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		outbounds = append(outbounds, detour)
 	}
-	group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.fallback, s.interruptExternalConnections)
+	group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.fallback, s.interruptExternalConnections, s.quality)
 	if err != nil {
 		return err
 	}
@@ -400,10 +402,13 @@ type URLTestGroup struct {
 	closed                       atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
 
-	fallback URLTestFallback
+	fallback             URLTestFallback
+	quality              *qualityFilter
+	qualityListenerID    uint64
+	qualityNotifyPending atomic.Bool
 }
 
-func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, fallback URLTestFallback, interruptExternalConnections bool) (*URLTestGroup, error) {
+func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, fallback URLTestFallback, interruptExternalConnections bool, quality *qualityFilter) (*URLTestGroup, error) {
 	if interval == 0 {
 		interval = C.DefaultURLTestInterval
 	}
@@ -434,9 +439,46 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		pause:                        service.FromContext[pause.Manager](ctx),
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: interruptExternalConnections,
+		quality:                      quality,
 	}
 	group.storeOutbounds(outbounds)
+	if quality.Enabled() {
+		group.qualityListenerID = quality.addListener(group.onQualitySample)
+	}
 	return group, nil
+}
+
+func (g *URLTestGroup) qualityDegradedSet(outbounds []adapter.Outbound, network string) map[string]bool {
+	if g.quality == nil || N.NetworkName(network) != N.NetworkTCP {
+		return nil
+	}
+	return g.quality.degradedSet(outbounds)
+}
+
+func (g *URLTestGroup) onQualitySample(tag string) {
+	if !g.quality.Enabled() || g.closed.Load() {
+		return
+	}
+	member := false
+	for _, outbound := range g.loadOutbounds() {
+		if isDirectLeafForHealth(outbound) && outbound.Tag() == tag {
+			member = true
+			break
+		}
+	}
+	if !member {
+		return
+	}
+	if !g.qualityNotifyPending.CompareAndSwap(false, true) {
+		return
+	}
+	time.AfterFunc(time.Second, func() {
+		g.qualityNotifyPending.Store(false)
+		if g.closed.Load() {
+			return
+		}
+		g.performUpdateCheck()
+	})
 }
 
 func (g *URLTestGroup) PostStart() {
@@ -472,6 +514,10 @@ func (g *URLTestGroup) Close() error {
 	if g.closed.Swap(true) {
 		return nil
 	}
+	if g.qualityListenerID != 0 {
+		g.quality.removeListener(g.qualityListenerID)
+		g.qualityListenerID = 0
+	}
 	if g.ticker != nil {
 		g.ticker.Stop()
 		g.ticker = nil
@@ -483,30 +529,73 @@ func (g *URLTestGroup) Close() error {
 }
 
 func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+	outbounds := g.loadOutbounds()
+	if len(outbounds) == 0 {
+		return nil, false
+	}
+	degraded := g.qualityDegradedSet(outbounds, network)
+	var selectedCached adapter.Outbound
+	if !g.fallback.enabled {
+		switch network {
+		case N.NetworkTCP:
+			selectedCached = g.selectedOutboundTCP.Load()
+		case N.NetworkUDP:
+			selectedCached = g.selectedOutboundUDP.Load()
+		}
+	}
+	if len(degraded) > 0 {
+		healthy := make([]adapter.Outbound, 0, len(outbounds))
+		for _, detour := range outbounds {
+			if !common.Contains(detour.Network(), network) {
+				continue
+			}
+			if degraded[detour.Tag()] {
+				continue
+			}
+			healthy = append(healthy, detour)
+		}
+		if len(healthy) > 0 {
+			cached := selectedCached
+			if cached != nil && !containsOutbound(healthy, cached) {
+				cached = nil
+			}
+			if outbound, ok := g.selectFrom(healthy, network, cached); outbound != nil {
+				loggerDebugSelected(g, network, outbound, true)
+				return outbound, ok
+			}
+		}
+	}
+	outbound, ok := g.selectFrom(outbounds, network, selectedCached)
+	if outbound != nil {
+		loggerDebugSelected(g, network, outbound, false)
+	}
+	return outbound, ok
+}
+
+func loggerDebugSelected(g *URLTestGroup, network string, outbound adapter.Outbound, qualityPass bool) {
+	if g.logger == nil {
+		return
+	}
+	g.logger.Debug("urltest selected ", outbound.Tag(), " network=", network, " quality_pass=", qualityPass)
+}
+
+func (g *URLTestGroup) selectFrom(outbounds []adapter.Outbound, network string, selectedCached adapter.Outbound) (adapter.Outbound, bool) {
 	var minDelay uint16
 	var minOutbound adapter.Outbound
 	var fallbackIgnoreOutboundDelay uint16
 	var fallbackIgnoreOutbound adapter.Outbound
-	if !g.fallback.enabled {
-		var selectedOutbound adapter.Outbound
-		switch network {
-		case N.NetworkTCP:
-			selectedOutbound = g.selectedOutboundTCP.Load()
-		case N.NetworkUDP:
-			selectedOutbound = g.selectedOutboundUDP.Load()
-		}
-		if selectedOutbound != nil {
-			if history := g.history.LoadURLTestHistory(RealTag(selectedOutbound, network)); history != nil {
-				minOutbound = selectedOutbound
-				minDelay = history.Delay
-			}
+	if !g.fallback.enabled && selectedCached != nil {
+		if history := g.history.LoadURLTestHistory(RealTag(selectedCached, network)); history != nil {
+			minOutbound = selectedCached
+			minDelay = history.Delay
 		}
 	}
-	outbounds := g.loadOutbounds()
+	candidates := make([]adapter.Outbound, 0, len(outbounds))
 	for _, detour := range outbounds {
 		if !common.Contains(detour.Network(), network) {
 			continue
 		}
+		candidates = append(candidates, detour)
 		history := g.history.LoadURLTestHistory(RealTag(detour, network))
 		if history == nil {
 			continue
@@ -536,17 +625,13 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		return fallbackIgnoreOutbound, true
 	}
 	if minOutbound == nil {
-		for _, detour := range outbounds {
-			if !common.Contains(detour.Network(), network) {
-				continue
-			}
-			return detour, false
+		if len(candidates) > 0 {
+			return candidates[0], false
 		}
 		return nil, false
 	}
 	return minOutbound, true
 }
-
 func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{}) {
 	if time.Since(g.lastActive.Load()) > g.interval {
 		g.lastActive.Store(time.Now())
