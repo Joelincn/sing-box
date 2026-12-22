@@ -64,12 +64,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	outbound.tlsConfig = tlsConfig
 
-	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
-		Context:        ctx,
-		Options:        options.DialerOptions,
-		RemoteIsDomain: options.ServerIsDomain(),
-		EntryFailover:  true,
-	})
+	outboundDialer, err := dialer.NewOutbound(ctx, tag, options.DialerOptions, options.ServerIsDomain())
 	if err != nil {
 		return nil, err
 	}

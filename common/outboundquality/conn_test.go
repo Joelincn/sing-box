@@ -30,6 +30,7 @@ func TestConnRecordsTCPInfoOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager := NewManager()
+	t.Cleanup(func() { _ = manager.Close() })
 	conn := NewConn(rawConn, manager, "node-a")
 	payload := make([]byte, 128*1024)
 	for i := 0; i < 10; i++ {
@@ -73,5 +74,133 @@ func TestConnActiveDurationSubtractsTrailingIdle(t *testing.T) {
 		LastDataRecvAge: 0,
 	}); got != 10*time.Second {
 		t.Fatalf("active duration = %v, want 10s", got)
+	}
+}
+
+func TestConnPeriodicSampleAndCloseDoesNotDuplicate(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" && runtime.GOOS != "windows" {
+		t.Skip("TCP_INFO is not supported on this platform")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	rawConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager()
+	t.Cleanup(func() { _ = manager.Close() })
+	conn := NewConn(rawConn, manager, "node-a").(*Conn)
+	payload := make([]byte, 1024*1024)
+	if _, err = conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	now := time.Now()
+	conn.sampleAccess.Lock()
+	conn.createdAt = now.Add(-20 * time.Second)
+	conn.sampleBaseTime = conn.createdAt
+	conn.sampleAccess.Unlock()
+	var count int
+	for i := 0; i < 20; i++ {
+		conn.periodicSample()
+		_, count = manager.Stats("node-a", time.Now(), time.Minute, 64*1024, 100*time.Millisecond)
+		if count > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if count != 1 {
+		t.Fatalf("periodic samples = %d, want 1", count)
+	}
+	if err = conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, count = manager.Stats("node-a", time.Now(), time.Minute, 64*1024, 100*time.Millisecond)
+	if count != 1 {
+		t.Fatalf("samples after close = %d, want 1 (no duplicate)", count)
+	}
+}
+
+func TestManagerPeriodicSamplerLifecycle(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	manager := NewManager()
+	defer manager.Close()
+	manager.sampleInterval = time.Hour
+	conn := NewConn(client, manager, "node-a")
+	manager.activeAccess.Lock()
+	started := len(manager.active) == 1 && manager.sampleStop != nil
+	manager.activeAccess.Unlock()
+	if !started {
+		t.Fatal("periodic sampler did not start with active connection")
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manager.activeAccess.Lock()
+	stopped := len(manager.active) == 0 && manager.sampleStop == nil
+	manager.activeAccess.Unlock()
+	if !stopped {
+		t.Fatal("periodic sampler did not stop after last connection closed")
+	}
+}
+
+func TestManagerPeriodicTickerRecordsLongConnection(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" && runtime.GOOS != "windows" {
+		t.Skip("TCP_INFO is not supported on this platform")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	rawConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager()
+	manager.sampleInterval = 200 * time.Millisecond
+	t.Cleanup(func() { _ = manager.Close() })
+	conn := NewConn(rawConn, manager, "node-a").(*Conn)
+	conn.sampleAccess.Lock()
+	conn.createdAt = time.Now().Add(-3 * time.Second)
+	conn.sampleBaseTime = conn.createdAt
+	conn.sampleAccess.Unlock()
+	payload := make([]byte, 1024*1024)
+	if _, err = conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, count := manager.Stats("node-a", time.Now(), time.Minute, 64*1024, 100*time.Millisecond)
+		if count > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("periodic ticker did not record a long-lived sample")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err = conn.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

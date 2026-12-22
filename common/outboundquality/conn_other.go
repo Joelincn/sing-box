@@ -4,6 +4,6 @@ package outboundquality
 
 import "time"
 
-func (c *Conn) platformActiveDuration() (time.Duration, bool) {
-	return 0, false
+func (c *Conn) platformLastActivity() (time.Time, bool) {
+	return time.Time{}, false
 }
