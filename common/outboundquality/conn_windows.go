@@ -2,17 +2,13 @@
 
 package outboundquality
 
-import (
-	"time"
-)
+import "time"
 
-// Read and Write record only first/last activity timestamps. Windows has no
-// Linux-style last-data TCP_INFO ages, so the active window is measured from
-// the first to the last payload operation observed on the wrapper.
+// Read and Write record only the last activity timestamp. Windows has no
+// Linux-style last-data TCP_INFO ages, so trailing idle time is derived from
+// the wrapper activity timestamp instead.
 func (c *Conn) touch() {
-	now := time.Now().UnixNano()
-	c.lastActivity.Store(now)
-	c.firstActivity.CompareAndSwap(0, now)
+	c.lastActivity.Store(time.Now().UnixNano())
 }
 
 func (c *Conn) Read(p []byte) (int, error) {
@@ -31,11 +27,10 @@ func (c *Conn) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *Conn) platformActiveDuration() (time.Duration, bool) {
-	first := c.firstActivity.Load()
+func (c *Conn) platformLastActivity() (time.Time, bool) {
 	last := c.lastActivity.Load()
-	if first == 0 || last <= first {
-		return 0, false
+	if last <= 0 {
+		return time.Time{}, false
 	}
-	return time.Duration(last - first), true
+	return time.Unix(0, last), true
 }

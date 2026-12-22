@@ -2,57 +2,195 @@ package outboundquality
 
 import (
 	"net"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
 
+const (
+	// periodicSampleMinBytes keeps periodic long-connection samples aligned with
+	// the default group minimum sample size. Slow streams accumulate across
+	// ticks instead of being discarded until enough bytes have moved.
+	periodicSampleMinBytes = 512 * 1024
+	// periodicSampleMinDuration is a sanity floor for a periodic sample.
+	periodicSampleMinDuration = 2 * time.Second
+	// periodicIdleResetTimeout prevents long idle gaps from being counted as
+	// transfer time when a connection becomes active again later.
+	periodicIdleResetTimeout = 20 * time.Second
+)
+
 // Conn wraps the outbound server TCP connection. It records no per-packet data:
-// only the connection creation time, and once on Close it reads kernel
-// TCP_INFO to get payload bytes and the age of the last data activity.
+// short connections are sampled once on Close from kernel TCP_INFO, while long
+// connections are also sampled periodically by the Manager using TCP_INFO byte
+// deltas. This covers multiplexed transports (for example Mieru underlays) that
+// keep one outer TCP connection alive across many user sessions.
 type Conn struct {
 	net.Conn
-	manager       *Manager
-	tag           string
-	createdAt     time.Time
-	firstActivity atomic.Int64
-	lastActivity  atomic.Int64
-	closed        atomic.Bool
+	manager      *Manager
+	tag          string
+	createdAt    time.Time
+	lastActivity atomic.Int64
+	closed       atomic.Bool
+
+	sampleAccess    sync.Mutex
+	sampleBaseBytes uint64
+	sampleBaseTime  time.Time
+	lastTickBytes   uint64
 }
 
 func NewConn(conn net.Conn, manager *Manager, tag string) net.Conn {
 	if manager == nil || tag == "" {
 		return conn
 	}
-	return &Conn{Conn: conn, manager: manager, tag: tag, createdAt: time.Now()}
+	now := time.Now()
+	c := &Conn{
+		Conn:           conn,
+		manager:        manager,
+		tag:            tag,
+		createdAt:      now,
+		sampleBaseTime: now,
+	}
+	manager.registerConn(c)
+	return c
 }
 
 func (c *Conn) Close() error {
-	if c.closed.CompareAndSwap(false, true) {
-		c.record()
+	if !c.closed.Swap(true) {
+		c.sampleAccess.Lock()
+		c.recordFinalLocked()
+		c.sampleAccess.Unlock()
+		c.manager.unregisterConn(c)
 	}
 	return c.Conn.Close()
 }
 
-func (c *Conn) record() {
+// recordFinalLocked records only the bytes not already reported by periodic
+// samples. This avoids double counting long-lived connections while preserving
+// the original close-time sampling for short connections.
+func (c *Conn) recordFinalLocked() {
 	metrics, ok := readTCPInfoMetrics(c.Conn)
 	if !ok || metrics.Bytes == 0 {
 		return
 	}
-	activeDuration := c.activeDuration(time.Now(), metrics)
+	if metrics.Bytes < c.sampleBaseBytes {
+		// Counter reset or a replaced baseline: fall back to the whole socket.
+		c.sampleBaseBytes = 0
+		c.sampleBaseTime = c.createdAt
+	}
+	deltaBytes := metrics.Bytes - c.sampleBaseBytes
+	if deltaBytes == 0 {
+		return
+	}
+	now := time.Now()
+	start, end, ok := c.activeWindow(now, metrics)
+	if !ok {
+		return
+	}
+	sampleStart := c.sampleBaseTime
+	if sampleStart.Before(start) {
+		sampleStart = start
+	}
+	if !end.After(sampleStart) {
+		return
+	}
+	activeDuration := end.Sub(sampleStart)
 	if activeDuration <= 0 {
 		return
 	}
-	c.manager.Record(c.tag, metrics.Bytes, activeDuration)
+	c.manager.Record(c.tag, deltaBytes, activeDuration)
+	c.sampleBaseBytes = metrics.Bytes
+	c.sampleBaseTime = now
+}
+
+func (c *Conn) periodicSample() {
+	if c.closed.Load() {
+		return
+	}
+	c.sampleAccess.Lock()
+	defer c.sampleAccess.Unlock()
+	if c.closed.Load() {
+		return
+	}
+	c.periodicSampleAt(time.Now())
+}
+
+// periodicSampleAt records the byte delta since the previous baseline once it
+// is large enough. Idle connections produce no sample and reset their baseline;
+// slow active streams accumulate bytes across ticks so their measured goodput
+// stays accurate.
+func (c *Conn) periodicSampleAt(now time.Time) {
+	if now.Sub(c.createdAt) < periodicSampleMinDuration {
+		return
+	}
+	metrics, ok := readTCPInfoMetrics(c.Conn)
+	if !ok {
+		return
+	}
+	if metrics.Bytes < c.sampleBaseBytes {
+		c.sampleBaseBytes = metrics.Bytes
+		c.sampleBaseTime = now
+		c.lastTickBytes = metrics.Bytes
+		return
+	}
+	if metrics.Bytes == c.lastTickBytes {
+		// No bytes moved since the previous tick: reset the baseline so an
+		// idle interval is not counted against a later active burst.
+		c.sampleBaseBytes = metrics.Bytes
+		c.sampleBaseTime = now
+		return
+	}
+	c.lastTickBytes = metrics.Bytes
+	deltaBytes := metrics.Bytes - c.sampleBaseBytes
+	_, end, ok := c.activeWindow(now, metrics)
+	if !ok {
+		if deltaBytes == 0 {
+			c.sampleBaseBytes = metrics.Bytes
+			c.sampleBaseTime = now
+		}
+		return
+	}
+	if !end.After(c.sampleBaseTime) {
+		// No new data activity since the baseline. Move the baseline forward so
+		// a later burst does not include this idle period.
+		c.sampleBaseBytes = metrics.Bytes
+		c.sampleBaseTime = now
+		return
+	}
+	activeDuration := end.Sub(c.sampleBaseTime)
+	if deltaBytes >= periodicSampleMinBytes && activeDuration >= periodicSampleMinDuration {
+		c.manager.Record(c.tag, deltaBytes, activeDuration)
+		c.sampleBaseBytes = metrics.Bytes
+		c.sampleBaseTime = now
+		return
+	}
+	if deltaBytes == 0 || now.Sub(end) > periodicIdleResetTimeout {
+		c.sampleBaseBytes = metrics.Bytes
+		c.sampleBaseTime = now
+	}
 }
 
 func (c *Conn) activeDuration(now time.Time, metrics tcpInfoMetrics) time.Duration {
-	if active, ok := c.platformActiveDuration(); ok {
-		return active
+	start, end, ok := c.activeWindow(now, metrics)
+	if !ok {
+		return 0
+	}
+	return end.Sub(start)
+}
+
+// activeWindow returns the connection start and the time of its last known
+// data activity. Linux/Android use TCP_INFO last-data ages to remove trailing
+// idle time; Windows uses the wrapper Read/Write activity timestamp.
+func (c *Conn) activeWindow(now time.Time, metrics tcpInfoMetrics) (time.Time, time.Time, bool) {
+	if last, ok := c.platformLastActivity(); ok {
+		if last.After(c.createdAt) {
+			return c.createdAt, last, true
+		}
+		return time.Time{}, time.Time{}, false
 	}
 	uptime := now.Sub(c.createdAt)
 	if uptime <= 0 {
-		return 0
+		return time.Time{}, time.Time{}, false
 	}
 	// Last_data_sent / Last_data_recv are milliseconds since last data in
 	// either direction. Ignore a stale field that cannot belong to this
@@ -68,14 +206,14 @@ func (c *Conn) activeDuration(now time.Time, metrics tcpInfoMetrics) time.Durati
 			lastActivityAge = age
 		}
 	}
-	activeDuration := uptime
 	if lastActivityAge >= 0 {
-		activeDuration -= lastActivityAge
+		end := now.Add(-lastActivityAge)
+		if end.After(c.createdAt) {
+			return c.createdAt, end, true
+		}
+		return time.Time{}, time.Time{}, false
 	}
-	if activeDuration < 0 {
-		return 0
-	}
-	return activeDuration
+	return c.createdAt, now, true
 }
 
 // Preserve the sing-box upstream unwrapping chain so TLS/transport wrappers
