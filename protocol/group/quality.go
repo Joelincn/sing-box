@@ -19,6 +19,9 @@ const (
 	defaultQualityMinSamples        = 3
 	defaultQualityMinSampleBytes    = 512 * 1024
 	defaultQualityMinSampleDuration = 2 * time.Second
+	// qualityCacheTTL bounds how long a cached degraded set can survive
+	// without re-evaluating the sliding sample window.
+	qualityCacheTTL = time.Second
 )
 
 // qualityFilter evaluates passive per-leaf throughput samples into a degraded
@@ -34,11 +37,12 @@ type qualityFilter struct {
 	minSampleBytes    uint64
 	minSampleDuration time.Duration
 
-	access        sync.Mutex
-	cacheValid    bool
-	cacheVersion  uint64
-	cacheTags     []string
-	cacheDegraded map[string]bool
+	access         sync.Mutex
+	cacheValid     bool
+	cacheVersion   uint64
+	cacheExpiresAt time.Time
+	cacheTags      []string
+	cacheDegraded  map[string]bool
 }
 
 func newQualityFilter(ctx context.Context, options *option.GroupQualityOptions) *qualityFilter {
@@ -89,16 +93,17 @@ func (q *qualityFilter) Enabled() bool {
 // degradedSet returns leaf tags whose passive median goodput is below the
 // configured thresholds. Nested groups are intentionally skipped here because
 // their own selection already applies leaf quality. The result is cached until
-// a new sample arrives or the member list changes, keeping per-connection
-// selection cheap on large node sets.
+// a new sample arrives, the member list changes, or the short cache TTL
+// expires so sliding-window expirations are respected on idle groups too.
 func (q *qualityFilter) degradedSet(members []adapter.Outbound) map[string]bool {
 	if !q.Enabled() {
 		return nil
 	}
+	now := time.Now()
 	version := q.manager.Version()
 	q.access.Lock()
 	defer q.access.Unlock()
-	if q.cacheValid && q.cacheVersion == version && sameMemberTags(q.cacheTags, members) {
+	if q.cacheValid && q.cacheVersion == version && now.Before(q.cacheExpiresAt) && sameMemberTags(q.cacheTags, members) {
 		return q.cacheDegraded
 	}
 	degraded := q.computeDegradedSet(members)
@@ -110,6 +115,7 @@ func (q *qualityFilter) degradedSet(members []adapter.Outbound) map[string]bool 
 	}
 	q.cacheValid = true
 	q.cacheVersion = version
+	q.cacheExpiresAt = now.Add(qualityCacheTTL)
 	q.cacheTags = tags
 	q.cacheDegraded = degraded
 	return degraded
