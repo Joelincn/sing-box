@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	defaultQualityMinGoodputMbps    = 2.0
+	defaultQualityMinGoodputMbps    = 5.0
 	defaultQualityRelativeFloor     = 0.35
-	defaultQualityWindow            = 10 * time.Minute
+	defaultQualityWindow            = 15 * time.Minute
 	defaultQualityMinSamples        = 3
 	defaultQualityMinSampleBytes    = 512 * 1024
 	defaultQualityMinSampleDuration = 2 * time.Second
