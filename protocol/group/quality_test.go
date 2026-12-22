@@ -180,3 +180,19 @@ func TestQualityFilterCacheRefreshesOnSampleAndMembers(t *testing.T) {
 	fast := &preMatchTestOutbound{tag: "fast"}
 	require.True(t, filter.degradedSet([]adapter.Outbound{slow, fast})["slow"])
 }
+
+func TestQualityFilterCacheExpiresByTime(t *testing.T) {
+	manager := outboundquality.NewManager()
+	slow := &preMatchTestOutbound{tag: "slow"}
+	recordQualityMbps(manager, "slow", 1, 3)
+	filter := newTestQualityFilter(manager)
+	require.True(t, filter.degradedSet([]adapter.Outbound{slow})["slow"])
+	// Simulate a stale cache surviving after the window advanced: once the
+	// TTL passed, the next selection must recompute from current samples.
+	filter.access.Lock()
+	filter.cacheExpiresAt = time.Now().Add(-time.Second)
+	poisoned := map[string]bool{"slow": false}
+	filter.cacheDegraded = poisoned
+	filter.access.Unlock()
+	require.True(t, filter.degradedSet([]adapter.Outbound{slow})["slow"])
+}
