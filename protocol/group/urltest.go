@@ -578,7 +578,11 @@ func loggerDebugSelected(g *URLTestGroup, network string, outbound adapter.Outbo
 	if g.logger == nil {
 		return
 	}
-	g.logger.Debug("urltest selected ", outbound.Tag(), " network=", network, " quality_pass=", qualityPass)
+	if g.quality.Enabled() {
+		g.logger.Debug("urltest selected ", outbound.Tag(), " network=", network, " quality_pass=", qualityPass)
+		return
+	}
+	g.logger.Debug("urltest selected ", outbound.Tag(), " network=", network)
 }
 
 func (g *URLTestGroup) selectFrom(outbounds []adapter.Outbound, network string, selectedCached adapter.Outbound) (adapter.Outbound, bool) {

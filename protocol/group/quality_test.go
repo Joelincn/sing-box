@@ -1,12 +1,15 @@
 package group
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/outboundquality"
 	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/log"
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
@@ -195,4 +198,42 @@ func TestQualityFilterCacheExpiresByTime(t *testing.T) {
 	filter.cacheDegraded = poisoned
 	filter.access.Unlock()
 	require.True(t, filter.degradedSet([]adapter.Outbound{slow})["slow"])
+}
+
+type qualityLogCapture struct {
+	log.Logger
+	access   sync.Mutex
+	messages []string
+}
+
+func (l *qualityLogCapture) Debug(args ...any) {
+	l.access.Lock()
+	defer l.access.Unlock()
+	l.messages = append(l.messages, fmt.Sprint(args...))
+}
+
+func (l *qualityLogCapture) lastMessage() string {
+	l.access.Lock()
+	defer l.access.Unlock()
+	if len(l.messages) == 0 {
+		return ""
+	}
+	return l.messages[len(l.messages)-1]
+}
+
+func TestURLTestQualityLogOnlyWhenEnabled(t *testing.T) {
+	outbound := &preMatchTestOutbound{tag: "node-a"}
+	plain := &qualityLogCapture{Logger: log.NewNOPFactory().Logger()}
+	group := &URLTestGroup{logger: plain}
+	loggerDebugSelected(group, N.NetworkTCP, outbound, false)
+	message := plain.lastMessage()
+	require.Contains(t, message, "urltest selected node-a")
+	require.NotContains(t, message, "quality_pass")
+
+	manager := outboundquality.NewManager()
+	withQuality := &qualityLogCapture{Logger: log.NewNOPFactory().Logger()}
+	group = &URLTestGroup{logger: withQuality, quality: newTestQualityFilter(manager)}
+	loggerDebugSelected(group, N.NetworkTCP, outbound, true)
+	message = withQuality.lastMessage()
+	require.Contains(t, message, "quality_pass=true")
 }
