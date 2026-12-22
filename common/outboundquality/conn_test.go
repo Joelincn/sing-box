@@ -9,8 +9,8 @@ import (
 )
 
 func TestConnRecordsTCPInfoOnClose(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
-		t.Skip("TCP_INFO is Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" && runtime.GOOS != "windows" {
+		t.Skip("TCP_INFO is not supported on this platform")
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -36,7 +36,7 @@ func TestConnRecordsTCPInfoOnClose(t *testing.T) {
 		if _, err = conn.Write(payload); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(60 * time.Millisecond)
+		time.Sleep(80 * time.Millisecond)
 	}
 	if err = conn.Close(); err != nil {
 		t.Fatal(err)

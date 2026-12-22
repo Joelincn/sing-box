@@ -12,10 +12,12 @@ import (
 // TCP_INFO to get payload bytes and the age of the last data activity.
 type Conn struct {
 	net.Conn
-	manager   *Manager
-	tag       string
-	createdAt time.Time
-	closed    atomic.Bool
+	manager       *Manager
+	tag           string
+	createdAt     time.Time
+	firstActivity atomic.Int64
+	lastActivity  atomic.Int64
+	closed        atomic.Bool
 }
 
 func NewConn(conn net.Conn, manager *Manager, tag string) net.Conn {
@@ -45,6 +47,9 @@ func (c *Conn) record() {
 }
 
 func (c *Conn) activeDuration(now time.Time, metrics tcpInfoMetrics) time.Duration {
+	if active, ok := c.platformActiveDuration(); ok {
+		return active
+	}
 	uptime := now.Sub(c.createdAt)
 	if uptime <= 0 {
 		return 0
