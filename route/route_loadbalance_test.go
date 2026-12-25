@@ -136,6 +136,13 @@ type failureListenerGroup struct {
 	calls int
 }
 
+func (g *failureListenerGroup) Tag() string {
+	if g.Outbound != nil {
+		return g.Outbound.Tag()
+	}
+	return "listener"
+}
+
 func (g *failureListenerGroup) OnConnectionFailure(context.Context) { g.calls++ }
 
 type failureDialer struct{ N.Dialer }

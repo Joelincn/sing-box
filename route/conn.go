@@ -150,11 +150,30 @@ func notifyConnectionFailure(ctx context.Context, chain []adapter.Outbound, err 
 	if !observedFailure && !adapter.ShouldNotifyConnectionFailure(ctx, err) {
 		return
 	}
-	for _, outbound := range chain {
+	for i, outbound := range chain {
 		if listener, ok := outbound.(adapter.ConnectionFailureListener); ok {
 			listener.OnConnectionFailure(ctx)
 		}
+		if i+1 < len(chain) {
+			if listener, ok := outbound.(adapter.MemberConnectionFailureListener); ok {
+				listener.OnMemberConnectionFailure(ctx, chain[i+1], err)
+			}
+		}
 	}
+}
+
+func outboundChainLeafTag(metadata *adapter.InboundContext) string {
+	if metadata != nil && len(metadata.OutboundChain) > 0 {
+		return metadata.OutboundChain[len(metadata.OutboundChain)-1].Tag()
+	}
+	return ""
+}
+
+func (m *ConnectionManager) reportEntryHandshakeFailure(ctx context.Context, metadata *adapter.InboundContext, err error) {
+	if m.entryFailover == nil || ctx == nil || ctx.Err() != nil || err == nil {
+		return
+	}
+	m.entryFailover.ReportOutboundFailure(outboundChainLeafTag(metadata))
 }
 
 func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -187,6 +206,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		if fragmentErr != nil {
 			fragmentErr = E.Cause(fragmentErr, "tls_fragment setup")
 			remoteConn.Close()
+			m.reportEntryHandshakeFailure(ctx, &metadata, fragmentErr)
 			N.CloseOnHandshakeFailure(conn, onClose, fragmentErr)
 			m.logger.ErrorContext(ctx, fragmentErr)
 			return
@@ -197,6 +217,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 	if err != nil {
 		err = E.Cause(err, "report handshake success")
 		remoteConn.Close()
+		m.reportEntryHandshakeFailure(ctx, &metadata, err)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		m.logger.ErrorContext(ctx, err)
 		return
@@ -205,6 +226,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		var spliced bool
 		spliced, err = m.spliceConnection(ctx, conn, remoteConn, onClose)
 		if err != nil {
+			m.reportEntryHandshakeFailure(ctx, &metadata, err)
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			remoteConn.Close()
 			m.logger.ErrorContext(ctx, err)
@@ -219,6 +241,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		if spoofErr != nil {
 			spoofErr = E.Cause(spoofErr, "tls_spoof setup")
 			remoteConn.Close()
+			m.reportEntryHandshakeFailure(ctx, &metadata, spoofErr)
 			N.CloseOnHandshakeFailure(conn, onClose, spoofErr)
 			m.logger.ErrorContext(ctx, spoofErr)
 			return
@@ -244,6 +267,9 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
+	ctx = adapter.WithConnectAttemptToken(ctx, adapter.NewConnectAttemptToken())
+	token, _ := adapter.ConnectAttemptTokenFromContext(ctx)
+	dialConfirmed := false
 	var (
 		remotePacketConn   net.PacketConn
 		remoteConn         net.Conn
@@ -251,6 +277,19 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		err                error
 		observer           dialFailureObserver
 	)
+	defer func() {
+		if m.entryFailover == nil {
+			return
+		}
+		if dialConfirmed {
+			m.entryFailover.Confirm(token)
+			return
+		}
+		m.entryFailover.Discard(token)
+		if ctx.Err() == nil && err != nil && adapter.ShouldNotifyConnectionFailure(ctx, err) {
+			m.entryFailover.ReportOutboundFailure(outboundChainLeafTag(&metadata))
+		}
+	}()
 	if metadata.UDPConnect {
 		if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
 			remoteConn, err = parallelDialer.DialParallelNetwork(ctx, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.FallbackDelay)
@@ -329,6 +368,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		m.logger.ErrorContext(ctx, err)
 		return
 	}
+	dialConfirmed = true
 	udpTimeout := packetTimeout(&metadata)
 	var (
 		spliceRemote any = remotePacketConn
@@ -893,9 +933,13 @@ func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer,
 	// repeatedly.
 	defer func() {
 		token, hasToken := adapter.ConnectAttemptTokenFromContext(ctx)
+		leafTag := outboundChainLeafTag(metadata)
+		if leafTag == "" {
+			leafTag = metadata.Outbound
+		}
 		if !hasToken {
 			if err != nil && ctx.Err() == nil {
-				m.entryFailover.ReportOutboundFailure(metadata.Outbound)
+				m.entryFailover.ReportOutboundFailure(leafTag)
 			}
 			return
 		}
@@ -905,17 +949,27 @@ func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer,
 		}
 		m.entryFailover.Discard(token)
 		if ctx.Err() == nil {
-			m.entryFailover.ReportOutboundFailure(metadata.Outbound)
+			m.entryFailover.ReportOutboundFailure(leafTag)
 		}
 	}()
-	conn, observed, err = m.dialTCPOnce(ctx, this, metadata)
-	if err == nil || !m.connectRetry.Enabled {
+	if !m.connectRetry.Enabled {
+		conn, observed, err = m.dialTCPOnce(ctx, this, metadata)
 		return conn, observed, err
 	}
 	policy := m.connectRetry
+	attemptCtx := ctx
+	if policy.Budget > 0 {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(ctx, policy.Budget)
+		defer cancel()
+	}
+	conn, observed, err = m.dialTCPOnce(attemptCtx, this, metadata)
+	if err == nil {
+		return conn, observed, err
+	}
 	start := time.Now()
 	for attempt := 1; attempt < policy.MaxAttempts; attempt++ {
-		if !connectRetryable(ctx, err) {
+		if !connectRetryable(attemptCtx, err) {
 			break
 		}
 		delay := policy.DelayFor(attempt)
@@ -926,7 +980,7 @@ func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer,
 		if delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
-			case <-ctx.Done():
+			case <-attemptCtx.Done():
 				timer.Stop()
 				return nil, observed, err
 			case <-timer.C:
@@ -934,7 +988,7 @@ func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer,
 		}
 		m.logger.DebugContext(ctx, "retry connect to ", metadata.Destination, " attempt ", attempt+1, "/", policy.MaxAttempts, ": ", err)
 		var attemptObserved bool
-		conn, attemptObserved, err = m.dialTCPOnce(ctx, this, metadata)
+		conn, attemptObserved, err = m.dialTCPOnce(attemptCtx, this, metadata)
 		observed = observed || attemptObserved
 		if err == nil {
 			m.logger.DebugContext(ctx, "connect retry to ", metadata.Destination, " succeeded on attempt ", attempt+1)
@@ -946,7 +1000,7 @@ func (m *ConnectionManager) dialTCPWithRetry(ctx context.Context, this N.Dialer,
 
 // connectRetryable reports whether a dial error is worth retrying.
 func connectRetryable(ctx context.Context, err error) bool {
-	if R.IsRejected(err) {
+	if R.IsRejected(err) || adapter.IsLocalServiceError(err) {
 		return false
 	}
 	return connectretry.Retryable(ctx, err)

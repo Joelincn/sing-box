@@ -371,15 +371,18 @@ func dialStreamOne(ctx context.Context, serverAddress string, opts TunnelDialOpt
 	u := url.URL{
 		Scheme: target.scheme,
 		Host:   target.urlHost,
-		Path:   path,
+		Path:   joinPathRoot(opts.PathRoot, path),
 	}
 
 	reqBodyR, reqBodyW := io.Pipe()
 
-	ctx, cancel := context.WithCancel(ctx)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), reqBodyR)
+	// Keep the established stream alive independently of the dial deadline:
+	// ctx only governs connection setup below, while connCtx lives until the
+	// returned connection is closed.
+	connCtx, connCancel := context.WithCancel(context.WithoutCancel(ctx))
+	req, err := http.NewRequestWithContext(connCtx, http.MethodPost, u.String(), reqBodyR)
 	if err != nil {
-		cancel()
+		connCancel()
 		_ = reqBodyW.Close()
 		client.CloseIdleConnections()
 		return nil, err
@@ -389,17 +392,38 @@ func dialStreamOne(ctx context.Context, serverAddress string, opts TunnelDialOpt
 	applyTunnelHeaders(req.Header, target.headerHost, TunnelModeStream)
 	req.Header.Set("Content-Type", ctype)
 
-	resp, err := client.Do(req)
-	if err != nil {
-		cancel()
+	type streamResponse struct {
+		response *http.Response
+		err      error
+	}
+	responseCh := make(chan streamResponse, 1)
+	go func() {
+		response, doErr := client.Do(req)
+		responseCh <- streamResponse{response: response, err: doErr}
+	}()
+	var (
+		resp     *http.Response
+		setupErr = ctx.Err()
+	)
+	if setupErr == nil {
+		select {
+		case <-ctx.Done():
+			setupErr = ctx.Err()
+		case result := <-responseCh:
+			resp = result.response
+			setupErr = result.err
+		}
+	}
+	if setupErr != nil {
+		connCancel()
 		_ = reqBodyW.Close()
 		client.CloseIdleConnections()
-		return nil, err
+		return nil, setupErr
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024))
 		_ = resp.Body.Close()
-		cancel()
+		connCancel()
 		_ = reqBodyW.Close()
 		client.CloseIdleConnections()
 		return nil, fmt.Errorf("stream bad status: %s (%s)", resp.Status, strings.TrimSpace(string(body)))
@@ -409,7 +433,7 @@ func dialStreamOne(ctx context.Context, serverAddress string, opts TunnelDialOpt
 		client:     client,
 		reader:     resp.Body,
 		writer:     reqBodyW,
-		cancel:     cancel,
+		cancel:     connCancel,
 		localAddr:  &net.TCPAddr{},
 		remoteAddr: &net.TCPAddr{},
 	}, nil

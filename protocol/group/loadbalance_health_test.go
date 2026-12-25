@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,4 +66,73 @@ func TestIsDirectLeafForHealth(t *testing.T) {
 	require.True(t, isDirectLeafForHealth(&Selector{}))
 	require.False(t, isDirectLeafForHealth(&URLTest{}))
 	require.False(t, isDirectLeafForHealth(&LoadBalance{}))
+}
+
+func TestLoadBalanceStrategySkipsExcludedMember(t *testing.T) {
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory("first", &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
+	history.StoreURLTestHistory("second", &adapter.URLTestHistory{Time: time.Now(), Delay: 20})
+	first := &preMatchTestOutbound{tag: "first"}
+	second := &preMatchTestOutbound{tag: "second"}
+	group := newHealthTestGroup(history, []adapter.Outbound{first, second})
+	group.excludeThreshold = 1
+	group.recordFailure("first", errors.New("boom"))
+	require.True(t, group.isExcluded("first"))
+	strategy := strategyRoundRobin(group, "")
+	metadata := &adapter.InboundContext{Network: N.NetworkTCP}
+	for i := 0; i < 4; i++ {
+		selected := strategy(metadata, true, nil)
+		require.Same(t, second, selected)
+	}
+}
+
+func TestLoadBalanceMemberConnectionFailureFromRoute(t *testing.T) {
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory("first", &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
+	first := &preMatchTestOutbound{tag: "first"}
+	group := newHealthTestGroup(history, []adapter.Outbound{first})
+	group.excludeThreshold = 1
+	ctx := adapter.WithContext(context.Background(), &adapter.InboundContext{Network: N.NetworkTCP})
+	ctx = adapter.WithConnectAttemptToken(ctx, 1)
+	group.onMemberConnectionFailure(ctx, first, errors.New("boom"))
+	require.True(t, group.isExcluded("first"))
+	// Retry of the same logical connection is deduped.
+	group.excludeThreshold = 2
+	group.onMemberConnectionFailure(ctx, first, errors.New("boom"))
+	require.Equal(t, 1, group.failures["first"])
+	// A new connection failure is counted.
+	next := adapter.WithConnectAttemptToken(ctx, 2)
+	group.onMemberConnectionFailure(next, first, errors.New("boom"))
+	require.Equal(t, 2, group.failures["first"])
+}
+
+type testCountingCloser struct {
+	closed atomic.Bool
+}
+
+func (c *testCountingCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func TestLoadBalanceTrackedConnectionInterruptAndWindowRollover(t *testing.T) {
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory("first", &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
+	first := &preMatchTestOutbound{tag: "first"}
+	group := newHealthTestGroup(history, []adapter.Outbound{first})
+	group.excludeThreshold = 1
+	group.interruptExistConns = true
+	group.windowStart = time.Now().Add(-2 * excludeWindow)
+	closer := &testCountingCloser{}
+	detach := group.trackMemberConnection(first, &adapter.InboundContext{Network: N.NetworkTCP}, closer)
+	require.NotNil(t, detach)
+	// A window rollover must keep tracking live connections.
+	group.healthAccess.Lock()
+	group.rotateWindowLocked(time.Now())
+	group.healthAccess.Unlock()
+	require.Len(t, group.trackedConns["first"], 1)
+	group.recordFailure("first", errors.New("boom"))
+	require.Eventually(t, closer.closed.Load, time.Second, 10*time.Millisecond)
+	detach()
+	require.Empty(t, group.trackedConns)
 }

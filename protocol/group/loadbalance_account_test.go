@@ -8,9 +8,7 @@ import (
 )
 
 func TestAccountFailureDeduplicatesPerConnection(t *testing.T) {
-	group := &LoadBalanceGroup{
-		failureTokenMax: make(map[string]adapter.ConnectAttemptToken),
-	}
+	group := &LoadBalanceGroup{}
 	ctx := adapter.WithConnectAttemptToken(context.Background(), 1)
 
 	count, notify := group.accountFailure(ctx, "a")
@@ -41,9 +39,7 @@ func TestAccountFailureDeduplicatesPerConnection(t *testing.T) {
 }
 
 func TestAccountFailureWithoutTokenAlwaysCounts(t *testing.T) {
-	group := &LoadBalanceGroup{
-		failureTokenMax: make(map[string]adapter.ConnectAttemptToken),
-	}
+	group := &LoadBalanceGroup{}
 	ctx := context.Background()
 	for i := 0; i < 3; i++ {
 		count, notify := group.accountFailure(ctx, "a")
@@ -55,12 +51,9 @@ func TestAccountFailureWithoutTokenAlwaysCounts(t *testing.T) {
 
 // Concurrent connections to the same node may interleave their retries. A
 // single-slot cache would recount the older connection's retry after the newer
-// connection overwrote the slot; the monotonic token high-water mark keeps it
-// counted exactly once.
+// connection overwrote the slot; per-token dedupe keeps each counted once.
 func TestAccountFailureDeduplicatesAcrossConcurrentConnections(t *testing.T) {
-	group := &LoadBalanceGroup{
-		failureTokenMax: make(map[string]adapter.ConnectAttemptToken),
-	}
+	group := &LoadBalanceGroup{}
 	older := adapter.WithConnectAttemptToken(context.Background(), 1)
 	newer := adapter.WithConnectAttemptToken(context.Background(), 2)
 
@@ -72,5 +65,20 @@ func TestAccountFailureDeduplicatesAcrossConcurrentConnections(t *testing.T) {
 	}
 	if count, notify := group.accountFailure(older, "a"); count || notify {
 		t.Fatalf("retry of an already counted connection must be ignored, got count=%v notify=%v", count, notify)
+	}
+}
+
+func TestAccountFailureCountsOutOfOrderTokens(t *testing.T) {
+	group := &LoadBalanceGroup{}
+	older := adapter.WithConnectAttemptToken(context.Background(), 10)
+	newer := adapter.WithConnectAttemptToken(context.Background(), 11)
+	if count, _ := group.accountFailure(newer, "a"); !count {
+		t.Fatal("newer connection failure should be counted")
+	}
+	if count, _ := group.accountFailure(older, "a"); !count {
+		t.Fatal("older concurrent connection failure must not be dropped")
+	}
+	if count, notify := group.accountFailure(older, "a"); count || notify {
+		t.Fatalf("retry of already counted older connection must be ignored, got count=%v notify=%v", count, notify)
 	}
 }

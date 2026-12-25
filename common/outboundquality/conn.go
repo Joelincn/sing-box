@@ -37,6 +37,8 @@ type Conn struct {
 	sampleBaseBytes uint64
 	sampleBaseTime  time.Time
 	lastTickBytes   uint64
+	lastTickTime    time.Time
+	lastTickActive  bool
 }
 
 func NewConn(conn net.Conn, manager *Manager, tag string) net.Conn {
@@ -50,6 +52,7 @@ func NewConn(conn net.Conn, manager *Manager, tag string) net.Conn {
 		tag:            tag,
 		createdAt:      now,
 		sampleBaseTime: now,
+		lastTickTime:   now,
 	}
 	manager.registerConn(c)
 	return c
@@ -127,10 +130,12 @@ func (c *Conn) periodicSampleAt(now time.Time) {
 	if !ok {
 		return
 	}
-	if metrics.Bytes < c.sampleBaseBytes {
+	if metrics.Bytes < c.sampleBaseBytes || metrics.Bytes < c.lastTickBytes {
 		c.sampleBaseBytes = metrics.Bytes
 		c.sampleBaseTime = now
 		c.lastTickBytes = metrics.Bytes
+		c.lastTickTime = now
+		c.lastTickActive = false
 		return
 	}
 	if metrics.Bytes == c.lastTickBytes {
@@ -138,36 +143,56 @@ func (c *Conn) periodicSampleAt(now time.Time) {
 		// idle interval is not counted against a later active burst.
 		c.sampleBaseBytes = metrics.Bytes
 		c.sampleBaseTime = now
+		c.lastTickBytes = metrics.Bytes
+		c.lastTickTime = now
+		c.lastTickActive = false
 		return
 	}
 	c.lastTickBytes = metrics.Bytes
-	deltaBytes := metrics.Bytes - c.sampleBaseBytes
-	_, end, ok := c.activeWindow(now, metrics)
-	if !ok {
-		if deltaBytes == 0 {
-			c.sampleBaseBytes = metrics.Bytes
-			c.sampleBaseTime = now
-		}
-		return
-	}
-	if !end.After(c.sampleBaseTime) {
-		// No new data activity since the baseline. Move the baseline forward so
-		// a later burst does not include this idle period.
+	_, end, hasActivity := c.activeWindow(now, metrics)
+	if !hasActivity || !end.After(c.lastTickTime) {
 		c.sampleBaseBytes = metrics.Bytes
 		c.sampleBaseTime = now
+		c.lastTickTime = now
+		c.lastTickActive = false
+		return
+	}
+	if !c.lastTickActive {
+		// First active tick after creation or an idle interval. We cannot tell
+		// when within this interval the activity began, so discard this interval
+		// and start a fresh baseline instead of counting leading idle time.
+		c.sampleBaseBytes = metrics.Bytes
+		c.sampleBaseTime = now
+		c.lastTickTime = now
+		c.lastTickActive = true
+		return
+	}
+	deltaBytes := metrics.Bytes - c.sampleBaseBytes
+	if deltaBytes < 0 {
+		c.sampleBaseBytes = metrics.Bytes
+		c.sampleBaseTime = now
+		c.lastTickTime = now
+		c.lastTickActive = false
 		return
 	}
 	activeDuration := end.Sub(c.sampleBaseTime)
+	if activeDuration <= 0 {
+		c.sampleBaseBytes = metrics.Bytes
+		c.sampleBaseTime = now
+		c.lastTickTime = now
+		c.lastTickActive = false
+		return
+	}
 	if deltaBytes >= periodicSampleMinBytes && activeDuration >= periodicSampleMinDuration {
 		c.manager.Record(c.tag, deltaBytes, activeDuration)
 		c.sampleBaseBytes = metrics.Bytes
 		c.sampleBaseTime = now
-		return
-	}
-	if deltaBytes == 0 || now.Sub(end) > periodicIdleResetTimeout {
+	} else if deltaBytes == 0 || now.Sub(end) > periodicIdleResetTimeout {
 		c.sampleBaseBytes = metrics.Bytes
 		c.sampleBaseTime = now
 	}
+	c.lastTickTime = now
+	c.lastTickActive = true
 }
 
 func (c *Conn) activeDuration(now time.Time, metrics tcpInfoMetrics) time.Duration {

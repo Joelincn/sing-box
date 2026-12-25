@@ -452,7 +452,7 @@ func (g *URLTestGroup) qualityDegradedSet(outbounds []adapter.Outbound, network 
 	if g.quality == nil || N.NetworkName(network) != N.NetworkTCP {
 		return nil
 	}
-	return g.quality.degradedSet(outbounds)
+	return g.quality.degradedSet(outbounds, network)
 }
 
 func (g *URLTestGroup) onQualitySample(tag string) {
@@ -551,7 +551,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 			if !common.Contains(detour.Network(), network) {
 				continue
 			}
-			if degraded[detour.Tag()] {
+			if qualityDegraded(degraded, detour, network) {
 				continue
 			}
 			healthy = append(healthy, detour)

@@ -11,6 +11,11 @@ const (
 	// maxSamplesPerTag bounds the per-outbound sample ring. With the default
 	// 15m window, 128 samples also cover periodic 10s samples for >20m.
 	maxSamplesPerTag = 128
+	// preferredSampleBytes and preferredSampleDuration match the default group
+	// thresholds. Sub-threshold samples stay eligible for custom lower
+	// thresholds but never evict samples that meet the default thresholds.
+	preferredSampleBytes    = 512 * 1024
+	preferredSampleDuration = 2 * time.Second
 	// defaultPeriodicSampleInterval controls how often long-lived connections
 	// are checked for incremental TCP_INFO throughput samples.
 	defaultPeriodicSampleInterval = 10 * time.Second
@@ -60,11 +65,7 @@ func (m *Manager) Record(tag string, bytes uint64, duration time.Duration) {
 	now := time.Now()
 	m.access.Lock()
 	list := m.samples[tag]
-	if len(list) >= maxSamplesPerTag {
-		copy(list, list[1:])
-		list = list[:maxSamplesPerTag-1]
-	}
-	list = append(list, sample{time: now, bytes: bytes, duration: duration})
+	list = appendSampleRing(list, sample{time: now, bytes: bytes, duration: duration})
 	m.samples[tag] = list
 	m.version.Add(1)
 	if len(m.listeners) > 0 {
@@ -79,6 +80,28 @@ func (m *Manager) Record(tag string, bytes uint64, duration time.Duration) {
 		return
 	}
 	m.access.Unlock()
+}
+
+func appendSampleRing(list []sample, next sample) []sample {
+	if len(list) < maxSamplesPerTag {
+		return append(list, next)
+	}
+	evict := -1
+	for i, existing := range list {
+		if existing.bytes < preferredSampleBytes || existing.duration < preferredSampleDuration {
+			evict = i
+			break
+		}
+	}
+	if evict < 0 {
+		if next.bytes < preferredSampleBytes || next.duration < preferredSampleDuration {
+			// Keep the ring of preferred samples intact.
+			return list
+		}
+		evict = 0
+	}
+	list = append(list[:evict], list[evict+1:]...)
+	return append(list, next)
 }
 
 func (m *Manager) registerConn(c *Conn) {
