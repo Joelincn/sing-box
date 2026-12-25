@@ -216,3 +216,60 @@ func TestManagerPeriodicTickerRecordsLongConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestConnCloseAfterIdleTickBurstDoesNotRecordSlowSample(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" && runtime.GOOS != "windows" {
+		t.Skip("TCP_INFO is not supported on this platform")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	rawConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager()
+	t.Cleanup(func() { _ = manager.Close() })
+	conn := NewConn(rawConn, manager, "node-a").(*Conn)
+	// Establish a baseline with one active tick, then observe an idle tick.
+	if _, err = conn.Write([]byte("warmup")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	now := time.Now()
+	conn.sampleAccess.Lock()
+	conn.createdAt = now.Add(-30 * time.Second)
+	conn.sampleBaseTime = conn.createdAt
+	conn.lastTickTime = conn.createdAt
+	conn.sampleAccess.Unlock()
+	conn.periodicSample()
+	conn.periodicSample()
+	// Simulate 10s of idle between the idle tick and a late burst followed by
+	// close without another periodic tick. The close sample must not record a
+	// slow goodput sample including that idle gap.
+	conn.sampleAccess.Lock()
+	conn.sampleBaseTime = time.Now().Add(-10 * time.Second)
+	conn.sampleAccess.Unlock()
+	burst := make([]byte, 1024*1024)
+	if _, err = conn.Write(burst); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err = conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, count := manager.Stats("node-a", time.Now(), time.Minute, 64*1024, 100*time.Millisecond)
+	if count != 0 {
+		t.Fatalf("close after idle tick recorded %d sample(s), want 0", count)
+	}
+}

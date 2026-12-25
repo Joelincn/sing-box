@@ -39,6 +39,7 @@ type Conn struct {
 	lastTickBytes   uint64
 	lastTickTime    time.Time
 	lastTickActive  bool
+	hadTick         bool
 }
 
 func NewConn(conn net.Conn, manager *Manager, tag string) net.Conn {
@@ -72,6 +73,13 @@ func (c *Conn) Close() error {
 // samples. This avoids double counting long-lived connections while preserving
 // the original close-time sampling for short connections.
 func (c *Conn) recordFinalLocked() {
+	if c.hadTick {
+		// Long-lived connections are sampled by the periodic ticker. Their close
+		// tail may follow an idle gap whose leading edge is unknown, so avoid a
+		// potentially slow close-time sample; periodic active ticks already cover
+		// meaningful traffic.
+		return
+	}
 	metrics, ok := readTCPInfoMetrics(c.Conn)
 	if !ok || metrics.Bytes == 0 {
 		return
@@ -126,6 +134,10 @@ func (c *Conn) periodicSampleAt(now time.Time) {
 	if now.Sub(c.createdAt) < periodicSampleMinDuration {
 		return
 	}
+	if c.closed.Load() {
+		return
+	}
+	c.hadTick = true
 	metrics, ok := readTCPInfoMetrics(c.Conn)
 	if !ok {
 		return
