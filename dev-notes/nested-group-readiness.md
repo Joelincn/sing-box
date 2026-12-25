@@ -524,3 +524,15 @@ urltest: connect retry failed after 4 attempts: <err>
 - 备份 tag：`mustang-pre-beta2` -> 旧版本 `de50874b0`
 - 验证：`go build ./...`（除既有 boxdd linkname 问题）、`go test ./dns/... ./protocol/group/... ./protocol/mieru/... ./protocol/sudoku/... ./route/... ./common/entryfailover/... ./common/connectretry/... ./common/urltest/... ./option/...` 全部通过
 - SFA 壳：`shell_ref=reF1nd-testing`（`1.15.0-beta.2-reF1nd`，Go 1.27.5）
+
+## 十九、beta.6 基线升级（2026-12-25）
+
+- 新基线：`v1.15.0-beta.6-reF1nd` = `347b973c8`
+- 旧基线：`v1.15.0-beta.2-reF1nd` = `33ab127b4`
+- 同步方式：`git rebase --onto v1.15.0-beta.6-reF1nd v1.15.0-beta.2-reF1nd sync-beta6`
+- 重放 **39 个定制提交**；冲突 2 处：
+  - `protocol/group/loadbalance.go`：上游改为 `option.OutboundReference` + `bindOptionalMembers`，重复 tag 校验已在 `bindMembers` 完成；保留 `exclude_threshold` 非负校验，去掉重复 tag 校验，保留 `interrupt_exclude` 警告与 excluder 初始化
+  - `protocol/tailscale/dns_transport.go`：上游重构 Tailscale DNS transport 并移除了 `dialer.NewResolveDialer` 路径；原提交中给该调用补 `EntryFailover=false` 的改动已不再适用，直接采用新版上游文件
+- 备份 tag：`mustang-pre-beta6` -> 旧版本 `bc592e545`
+- 验证：`go build ./...`（除既有 boxdd linkname 问题）、`go test ./common/outboundquality/... ./common/dialer/... ./protocol/group/... ./option/... ./protocol/mieru/... ./protocol/sudoku/... ./dns/... ./common/entryfailover/... ./common/connectretry/... ./common/urltest/... ./route/... ./experimental/observability/...` 全部通过；`common/netns` 因当前容器无 namespace 权限失败（环境限制）
+- SFA 壳：`shell_ref=reF1nd-testing`（Go 1.27.5）
