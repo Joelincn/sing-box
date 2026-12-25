@@ -113,29 +113,39 @@ func (s *HistoryStorage) Close() error {
 
 func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error) {
 	policy := service.FromContext[connectretry.Policy](ctx)
-	if !policy.Enabled {
-		return urlTestWithWarmup(ctx, link, detour)
-	}
 	// One probe is one logical connection: retries share a token so the
-	// circuit breaker and the forced URL test count it once.
+	// circuit breaker and the forced URL test count it once, and entry failover
+	// only pins the entry after the probe succeeds.
 	ctx = adapter.WithConnectAttemptToken(ctx, adapter.NewConnectAttemptToken())
-	var retryLog logger.Logger
-	if factory := service.FromContext[log.Factory](ctx); factory != nil {
-		retryLog = factory.NewLogger("urltest")
-	}
-	var result uint16
-	err := connectretry.Do(ctx, policy, retryLog, func(attemptCtx context.Context) error {
-		delay, attemptErr := urlTestWithWarmup(attemptCtx, link, detour)
-		if attemptErr == nil {
-			result = delay
-		}
-		return attemptErr
-	})
 	token, _ := adapter.ConnectAttemptTokenFromContext(ctx)
 	entryFailover := service.FromContext[*entryfailover.Manager](ctx)
+	var (
+		result uint16
+		err    error
+	)
+	if !policy.Enabled {
+		result, err = urlTestWithWarmup(ctx, link, detour)
+	} else {
+		var retryLog logger.Logger
+		if factory := service.FromContext[log.Factory](ctx); factory != nil {
+			retryLog = factory.NewLogger("urltest")
+		}
+		err = connectretry.Do(ctx, policy, retryLog, func(attemptCtx context.Context) error {
+			delay, attemptErr := urlTestWithWarmup(attemptCtx, link, detour)
+			if attemptErr == nil {
+				result = delay
+			}
+			return attemptErr
+		})
+	}
 	if err != nil {
 		if entryFailover != nil {
 			entryFailover.Discard(token)
+			if ctx.Err() == nil {
+				if outbound, loaded := detour.(interface{ Tag() string }); loaded {
+					entryFailover.ReportOutboundFailure(outbound.Tag())
+				}
+			}
 		}
 		return 0, err
 	}

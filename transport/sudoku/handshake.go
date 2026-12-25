@@ -2,11 +2,13 @@ package sudoku
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/transport/sudoku/crypto"
@@ -144,7 +146,7 @@ type ClientHandshakeOptions struct {
 }
 
 func ClientHandshake(rawConn net.Conn, cfg *ProtocolConfig) (net.Conn, error) {
-	return ClientHandshakeWithOptions(rawConn, cfg, ClientHandshakeOptions{})
+	return ClientHandshakeWithContext(context.Background(), rawConn, cfg, ClientHandshakeOptions{})
 }
 
 func isLegacyHTTPMaskMode(mode string) bool {
@@ -157,11 +159,45 @@ func isLegacyHTTPMaskMode(mode string) bool {
 }
 
 func ClientHandshakeWithOptions(rawConn net.Conn, cfg *ProtocolConfig, opt ClientHandshakeOptions) (net.Conn, error) {
+	return ClientHandshakeWithContext(context.Background(), rawConn, cfg, opt)
+}
+
+func ClientHandshakeWithContext(ctx context.Context, rawConn net.Conn, cfg *ProtocolConfig, opt ClientHandshakeOptions) (net.Conn, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config is required")
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout := time.Duration(cfg.HandshakeTimeoutSeconds) * time.Second; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	var (
+		finishedAccess sync.Mutex
+		finished       bool
+		stopCancel     func() bool
+	)
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			finishedAccess.Lock()
+			if !finished {
+				_ = rawConn.Close()
+			}
+			finishedAccess.Unlock()
+		})
+		defer func() {
+			finishedAccess.Lock()
+			finished = true
+			finishedAccess.Unlock()
+			if stopCancel != nil {
+				stopCancel()
+			}
+		}()
 	}
 
 	if !cfg.DisableHTTPMask && isLegacyHTTPMaskMode(cfg.HTTPMaskMode) {
@@ -186,6 +222,10 @@ func ClientHandshakeWithOptions(rawConn net.Conn, cfg *ProtocolConfig, opt Clien
 	if _, err := kipHandshakeClient(rc, seed, kipUserHashFromKey(cfg.Key), KIPFeatAll, choice.Hint, choice.HasHint); err != nil {
 		_ = rc.Close()
 		return nil, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = rc.Close()
+		return nil, ctxErr
 	}
 
 	return rc, nil

@@ -176,6 +176,19 @@ type ConnectionFailureListener interface {
 	OnConnectionFailure(ctx context.Context)
 }
 
+// MemberConnectionFailureListener is notified with the selected chain member
+// when dialing a resolved outbound chain fails. Group implementations use this
+// to account failures for the member they selected.
+type MemberConnectionFailureListener interface {
+	OnMemberConnectionFailure(ctx context.Context, member Outbound, err error)
+}
+
+// MemberConnectionTracker receives live connections routed through a group so
+// implementations can optionally interrupt connections of excluded members.
+type MemberConnectionTracker interface {
+	TrackMemberConnection(member Outbound, metadata *InboundContext, closer io.Closer) (detach func())
+}
+
 type PreMatchOutboundGroup interface {
 	OutboundGroup
 	// selectOutbound resolves nested groups and returns nil when the selected outbound is not eligible for pre-match.

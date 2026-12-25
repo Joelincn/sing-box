@@ -347,3 +347,49 @@ func TestAutoClientSubnetBypassWarning(t *testing.T) {
 		t.Fatalf("expected no bypass warning, got %q", warning)
 	}
 }
+
+func TestClientCacheKeyUsesAutoClientSubnet(t *testing.T) {
+	manager := &autoClientSubnetManager{}
+	manager.state.Store(&autoClientSubnetState{v4: netip.MustParsePrefix("14.219.91.0/24")})
+	client := &Client{autoClientSubnet: manager}
+	transport := &fakeDNSTransport{tag: "t"}
+	message := &mDNS.Msg{Question: []mDNS.Question{{Name: "example.", Qtype: mDNS.TypeA}}}
+	key := client.newCacheKey(transport, message.Question[0], message, adapter.DNSQueryOptions{})
+	if key.clientSubnet != netip.MustParsePrefix("14.219.91.0/24") {
+		t.Fatalf("cache key subnet = %v", key.clientSubnet)
+	}
+	prepared := client.prepareExchangeMessage(message.Copy(), adapter.DNSQueryOptions{})
+	preparedKey := client.newCacheKey(transport, prepared.Question[0], prepared, adapter.DNSQueryOptions{})
+	if preparedKey != key {
+		t.Fatalf("cache key mismatch: raw=%v prepared=%v", key, preparedKey)
+	}
+}
+
+func TestClientLookupDoesNotServePreECSCacheAfterDetection(t *testing.T) {
+	manager := &autoClientSubnetManager{}
+	client := NewClient(ClientOptions{
+		Context:          context.Background(),
+		autoClientSubnet: manager,
+	})
+	transport := &fakeDNSTransport{tag: "t", address: netip.MustParseAddr("192.0.2.1")}
+	options := adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv4Only}
+	addresses, err := client.Lookup(context.Background(), transport, "example.com", options, nil)
+	if err != nil || len(addresses) == 0 || addresses[0] != netip.MustParseAddr("192.0.2.1") {
+		t.Fatalf("pre-ECS lookup = %v, err = %v", addresses, err)
+	}
+	if transport.queryCount.Load() != 1 {
+		t.Fatalf("pre-ECS queries = %d, want 1", transport.queryCount.Load())
+	}
+	// Once auto ECS is detected, the cached pre-ECS response must not be
+	// served under the old key.
+	manager.state.Store(&autoClientSubnetState{v4: netip.MustParsePrefix("14.219.91.0/24")})
+	transport.address = netip.MustParseAddr("192.0.2.2")
+	transport.queryCount.Store(0)
+	addresses, err = client.Lookup(context.Background(), transport, "example.com", options, nil)
+	if err != nil || len(addresses) == 0 || addresses[0] != netip.MustParseAddr("192.0.2.2") {
+		t.Fatalf("post-ECS lookup = %v, err = %v", addresses, err)
+	}
+	if transport.queryCount.Load() != 1 {
+		t.Fatalf("post-ECS queries = %d, want 1", transport.queryCount.Load())
+	}
+}

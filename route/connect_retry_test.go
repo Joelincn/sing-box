@@ -189,3 +189,22 @@ func TestConnectRetrySharesAttemptToken(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectRetryBudgetBoundsFirstAttempt(t *testing.T) {
+	manager := newTestConnectionManager(ConnectRetryPolicy{
+		Enabled:     true,
+		MaxAttempts: 4,
+		Delays:      []time.Duration{0},
+		Budget:      120 * time.Millisecond,
+	})
+	slow := &slowDialer{delay: time.Second}
+	metadata := adapter.InboundContext{Destination: M.ParseSocksaddr("example.com:443")}
+	start := time.Now()
+	_, _, err := manager.dialTCPWithRetry(context.Background(), slow, &metadata)
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("retry budget did not bound first attempt: %v", elapsed)
+	}
+}

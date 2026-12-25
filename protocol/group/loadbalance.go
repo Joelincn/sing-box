@@ -22,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -193,9 +194,10 @@ func (s *LoadBalance) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 		outbounds = append(outbounds, detour)
 	}
 	if len(s.tags) == 0 {
-		detour, _ := s.outbound.Outbound("Compatible")
-		s.tags = append(s.tags, detour.Tag())
-		outbounds = append(outbounds, detour)
+		if detour, loaded := s.outbound.Outbound("Compatible"); loaded && detour != nil {
+			s.tags = append(s.tags, detour.Tag())
+			outbounds = append(outbounds, detour)
+		}
 	}
 	group, err := NewLoadBalanceGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.idleTimeout, s.ttl, s.strategy, s.excludeThreshold, s.interruptExistConns, s.interruptExcluder, s.quality)
 	if err != nil {
@@ -348,6 +350,19 @@ func (s *LoadBalance) OnConnectionFailure(context.Context) {
 	go s.group.CheckOutbounds(true)
 }
 
+func (s *LoadBalance) OnMemberConnectionFailure(ctx context.Context, member adapter.Outbound, err error) {
+	if s.group != nil {
+		s.group.onMemberConnectionFailure(ctx, member, err)
+	}
+}
+
+func (s *LoadBalance) TrackMemberConnection(member adapter.Outbound, metadata *adapter.InboundContext, closer io.Closer) func() {
+	if s.group == nil {
+		return nil
+	}
+	return s.group.trackMemberConnection(member, metadata, closer)
+}
+
 func (s *LoadBalance) InterfaceUpdated(context.Context) {
 	group := s.group
 	if group == nil {
@@ -408,7 +423,7 @@ func (s *LoadBalance) ListenPacket(ctx context.Context, destination M.Socksaddr)
 	if err == nil {
 		wrapped := s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx))
 		if tag := RealTag(outbound, N.NetworkUDP); s.group.trackingEnabled() {
-			tracked := &trackedPacketConn{PacketConn: wrapped, group: s.group, tag: tag, protected: s.group.interruptExcluder.isProtected(&metadata)}
+			tracked := newTrackedPacketConn(wrapped, s.group, tag, s.group.interruptExcluder.isProtected(&metadata))
 			if tracked.protected {
 				s.group.logger.Debug("load-balance interrupt exclude protected packet connection to ", destination, " on ", tag)
 			}
@@ -515,15 +530,14 @@ type LoadBalanceGroup struct {
 	healthAccess     sync.Mutex
 	failures         map[string]int
 	excluded         map[string]bool
-	// failureTokenMax stores the newest connect token already counted for a
-	// tag. Tokens increase monotonically per process, so every retry of an
-	// already counted connection compares lower and is ignored, even when
-	// several connections to the same node are failing concurrently.
-	failureTokenMax map[string]adapter.ConnectAttemptToken
-	// notifyTokenMax dedupes the forced URL test triggered by a connection
+	// failureTokens tracks connect attempt tokens already counted per tag.
+	// Tokens are unique per logical connection, so retries of one connection
+	// are ignored while distinct concurrent failures are still counted.
+	failureTokens map[string]map[adapter.ConnectAttemptToken]struct{}
+	// notifyTokens dedupes the forced URL test triggered by a connection
 	// failure, so retries do not spawn one test wave per attempt.
-	notifyTokenMax adapter.ConnectAttemptToken
-	windowStart    time.Time
+	notifyTokens map[adapter.ConnectAttemptToken]struct{}
+	windowStart  time.Time
 
 	interruptExistConns bool
 	interruptExcluder   *interruptExcluder
@@ -568,7 +582,8 @@ func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundMa
 		excludeThreshold: excludeThreshold,
 		failures:         make(map[string]int),
 		excluded:         make(map[string]bool),
-		failureTokenMax:  make(map[string]adapter.ConnectAttemptToken),
+		failureTokens:    make(map[string]map[adapter.ConnectAttemptToken]struct{}),
+		notifyTokens:     make(map[adapter.ConnectAttemptToken]struct{}),
 		windowStart:      time.Now(),
 
 		interruptExistConns: interruptExistConns,
@@ -845,19 +860,69 @@ func (c *trackedConn) isProtected() bool {
 	return c.protected
 }
 
+func (c *trackedConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *trackedConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *trackedConn) WriterReplaceable() bool {
+	return true
+}
+
 type trackedPacketConn struct {
-	net.PacketConn
+	N.NetPacketConn
 	group     *LoadBalanceGroup
 	tag       string
 	protected bool
 }
 
+func newTrackedPacketConn(conn net.PacketConn, group *LoadBalanceGroup, tag string, protected bool) *trackedPacketConn {
+	packetConn, loaded := conn.(N.NetPacketConn)
+	if !loaded {
+		packetConn = bufio.NewPacketConn(conn)
+	}
+	return &trackedPacketConn{
+		NetPacketConn: packetConn,
+		group:         group,
+		tag:           tag,
+		protected:     protected,
+	}
+}
+
 func (c *trackedPacketConn) Close() error {
 	c.group.untrackConn(c.tag, c)
-	return c.PacketConn.Close()
+	return c.NetPacketConn.Close()
 }
 
 func (c *trackedPacketConn) isProtected() bool {
+	return c.protected
+}
+
+func (c *trackedPacketConn) Upstream() any {
+	return c.NetPacketConn
+}
+
+func (c *trackedPacketConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *trackedPacketConn) WriterReplaceable() bool {
+	return true
+}
+
+type routeTrackedCloser struct {
+	closer    io.Closer
+	protected bool
+}
+
+func (c *routeTrackedCloser) Close() error {
+	return c.closer.Close()
+}
+
+func (c *routeTrackedCloser) isProtected() bool {
 	return c.protected
 }
 
@@ -868,12 +933,36 @@ type protectedConn interface {
 func (g *LoadBalanceGroup) trackConn(tag string, conn io.Closer) {
 	g.connAccess.Lock()
 	defer g.connAccess.Unlock()
+	if g.trackedConns == nil {
+		g.trackedConns = make(map[string]map[io.Closer]struct{})
+	}
 	set, ok := g.trackedConns[tag]
 	if !ok {
 		set = make(map[io.Closer]struct{})
 		g.trackedConns[tag] = set
 	}
 	set[conn] = struct{}{}
+}
+
+func (g *LoadBalanceGroup) trackMemberConnection(member adapter.Outbound, metadata *adapter.InboundContext, closer io.Closer) func() {
+	if !g.trackingEnabled() || closer == nil {
+		return nil
+	}
+	tag := RealTag(member, metadataNetwork(metadata))
+	if tag == "" {
+		return nil
+	}
+	tracked := &routeTrackedCloser{
+		closer:    closer,
+		protected: g.interruptExcluder.isProtected(metadata),
+	}
+	if tracked.protected {
+		g.logger.Debug("load-balance interrupt exclude protected connection on ", tag)
+	}
+	g.trackConn(tag, tracked)
+	return func() {
+		g.untrackConn(tag, tracked)
+	}
 }
 
 func (g *LoadBalanceGroup) untrackConn(tag string, conn io.Closer) {
@@ -919,10 +1008,9 @@ func (g *LoadBalanceGroup) rotateWindowLocked(now time.Time) {
 	}
 	clear(g.failures)
 	clear(g.excluded)
+	clear(g.failureTokens)
+	clear(g.notifyTokens)
 	g.windowStart = now
-	g.connAccess.Lock()
-	clear(g.trackedConns)
-	g.connAccess.Unlock()
 }
 
 func (g *LoadBalanceGroup) isExcluded(tag string) bool {
@@ -945,6 +1033,26 @@ func (g *LoadBalanceGroup) isAvailable(proxy adapter.Outbound, network string) b
 	return !g.isExcluded(RealTag(proxy, network))
 }
 
+func (g *LoadBalanceGroup) onMemberConnectionFailure(ctx context.Context, member adapter.Outbound, err error) {
+	if !g.healthEnabled() || err == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	if !adapter.ShouldNotifyConnectionFailure(ctx, err) {
+		return
+	}
+	if !isDirectLeafForHealth(member) {
+		return
+	}
+	network := metadataNetwork(adapter.ContextFrom(ctx))
+	tag := RealTag(member, network)
+	if tag == "" {
+		return
+	}
+	if count, _ := g.accountFailure(ctx, tag); count {
+		g.recordFailure(tag, err)
+	}
+}
+
 // accountFailure decides whether this failure should be counted for tag and
 // whether it should trigger the forced URL test. Both decisions are deduped per
 // logical connection token so transparent retries do not multiply accounting.
@@ -955,13 +1063,25 @@ func (g *LoadBalanceGroup) accountFailure(ctx context.Context, tag string) (coun
 	}
 	g.healthAccess.Lock()
 	defer g.healthAccess.Unlock()
-	count = g.failureTokenMax[tag] < token
-	if count {
-		g.failureTokenMax[tag] = token
+	g.rotateWindowLocked(time.Now())
+	if g.failureTokens == nil {
+		g.failureTokens = make(map[string]map[adapter.ConnectAttemptToken]struct{})
 	}
-	notify = g.notifyTokenMax < token
-	if notify {
-		g.notifyTokenMax = token
+	tokens := g.failureTokens[tag]
+	if tokens == nil {
+		tokens = make(map[adapter.ConnectAttemptToken]struct{})
+		g.failureTokens[tag] = tokens
+	}
+	if _, seen := tokens[token]; !seen {
+		tokens[token] = struct{}{}
+		count = true
+	}
+	if g.notifyTokens == nil {
+		g.notifyTokens = make(map[adapter.ConnectAttemptToken]struct{})
+	}
+	if _, seen := g.notifyTokens[token]; !seen {
+		g.notifyTokens[token] = struct{}{}
+		notify = true
 	}
 	return count, notify
 }
@@ -970,7 +1090,7 @@ func (g *LoadBalanceGroup) recordFailure(tag string, err error) {
 	if !g.healthEnabled() || err == nil {
 		return
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || adapter.IsLocalServiceError(err) {
 		return
 	}
 	g.healthAccess.Lock()
@@ -1017,16 +1137,32 @@ func (g *LoadBalanceGroup) filterOutboundsByNetwork(outbounds []adapter.Outbound
 }
 
 func (g *LoadBalanceGroup) aliveForMetadata(proxy adapter.Outbound, metadata *adapter.InboundContext) bool {
-	return g.aliveForTestURL(proxy, metadataNetwork(metadata), make(map[string]bool))
+	network := metadataNetwork(metadata)
+	if !g.aliveForTestURL(proxy, network, make(map[string]bool)) {
+		return false
+	}
+	if !g.healthEnabled() {
+		return true
+	}
+	return !g.isExcluded(RealTag(proxy, network))
 }
 
 // qualityDegradedSet returns leaf tags degraded by passive throughput samples
 // for this selection. Quality is only measured on TCP leaf connections.
+// qualityDegraded returns whether proxy is degraded by quality samples for
+// the selected network. The degraded set is keyed by real leaf tags.
+func qualityDegraded(degraded map[string]bool, proxy adapter.Outbound, network string) bool {
+	if len(degraded) == 0 || proxy == nil {
+		return false
+	}
+	return degraded[RealTag(proxy, network)]
+}
+
 func (g *LoadBalanceGroup) qualityDegradedSet(outbounds []adapter.Outbound, metadata *adapter.InboundContext) map[string]bool {
 	if g.quality == nil || metadataNetwork(metadata) != N.NetworkTCP {
 		return nil
 	}
-	return g.quality.degradedSet(outbounds)
+	return g.quality.degradedSet(outbounds, metadataNetwork(metadata))
 }
 
 func (g *LoadBalanceGroup) nextFallback(outbounds []adapter.Outbound, metadata *adapter.InboundContext, touch bool, matcher outboundMatcher) adapter.Outbound {
@@ -1145,7 +1281,7 @@ func strategyRoundRobin(g *LoadBalanceGroup, url string) strategyFn {
 				if !g.aliveForMetadata(proxy, metadata) {
 					continue
 				}
-				if attempt == 0 && degraded[proxy.Tag()] {
+				if attempt == 0 && qualityDegraded(degraded, proxy, metadataNetwork(metadata)) {
 					continue
 				}
 				if matcher != nil && !matcher(proxy) {
@@ -1180,7 +1316,7 @@ func strategyConsistentHashing(g *LoadBalanceGroup, url string) strategyFn {
 			attemptKey := key
 			for i := 0; i < maxRetry; i++ {
 				proxy := outbounds[jumpHash(attemptKey, buckets)]
-				if g.aliveForMetadata(proxy, metadata) && (allowDegraded || !degraded[proxy.Tag()]) {
+				if g.aliveForMetadata(proxy, metadata) && (allowDegraded || !qualityDegraded(degraded, proxy, metadataNetwork(metadata))) {
 					return proxy
 				}
 				attemptKey++
@@ -1189,7 +1325,7 @@ func strategyConsistentHashing(g *LoadBalanceGroup, url string) strategyFn {
 		}
 		tryScan := func(allowDegraded bool) adapter.Outbound {
 			for _, proxy := range outbounds {
-				if g.aliveForMetadata(proxy, metadata) && (allowDegraded || !degraded[proxy.Tag()]) {
+				if g.aliveForMetadata(proxy, metadata) && (allowDegraded || !qualityDegraded(degraded, proxy, metadataNetwork(metadata))) {
 					return proxy
 				}
 			}
@@ -1258,7 +1394,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 			return selected != nil || action == adapter.PreMatchContinue
 		}
 		if cachedTag, has := lruCache.Peek(key); has {
-			if candidate := findOutboundByTag(outbounds, cachedTag); candidate != nil && g.aliveForMetadata(candidate, metadata) && !degraded[candidate.Tag()] {
+			if candidate := findOutboundByTag(outbounds, cachedTag); candidate != nil && g.aliveForMetadata(candidate, metadata) && !qualityDegraded(degraded, candidate, metadataNetwork(metadata)) {
 				selected, action := selectOutbound(candidate)
 				if shouldPersist(selected, action) {
 					lruCache.Get(key)
@@ -1289,7 +1425,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 				if !g.aliveForMetadata(proxy, metadata) {
 					continue
 				}
-				if pass == 0 && degraded[proxy.Tag()] {
+				if pass == 0 && qualityDegraded(degraded, proxy, metadataNetwork(metadata)) {
 					continue
 				}
 				selected, action := selectOutbound(proxy)
@@ -1302,7 +1438,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 				if !g.aliveForMetadata(proxy, metadata) {
 					continue
 				}
-				if pass == 0 && degraded[proxy.Tag()] {
+				if pass == 0 && qualityDegraded(degraded, proxy, metadataNetwork(metadata)) {
 					continue
 				}
 				selected, action := selectOutbound(proxy)
@@ -1340,7 +1476,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 		key := hash.Hash(getKeyWithSrcAndDst(metadata))
 		degraded := g.qualityDegradedSet(outbounds, metadata)
 		if cachedTag, has := lruCache.Peek(key); has {
-			if cached := findOutboundByTag(outbounds, cachedTag); cached != nil && g.aliveForMetadata(cached, metadata) && !degraded[cached.Tag()] {
+			if cached := findOutboundByTag(outbounds, cachedTag); cached != nil && g.aliveForMetadata(cached, metadata) && !qualityDegraded(degraded, cached, metadataNetwork(metadata)) {
 				if cached != preferred {
 					return nil
 				}
@@ -1402,7 +1538,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 			candidate = findOutboundByTag(outbounds, cachedTag)
 		}
 		validMapping := candidate != nil
-		if validMapping && g.aliveForMetadata(candidate, metadata) && !degraded[candidate.Tag()] {
+		if validMapping && g.aliveForMetadata(candidate, metadata) && !qualityDegraded(degraded, candidate, metadataNetwork(metadata)) {
 			matched := matcher == nil || matcher(candidate)
 			if matcher != nil && touch {
 				lruCache.Get(key)
@@ -1426,7 +1562,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 				if !g.aliveForMetadata(proxy, metadata) {
 					continue
 				}
-				if pass == 0 && degraded[proxy.Tag()] {
+				if pass == 0 && qualityDegraded(degraded, proxy, metadataNetwork(metadata)) {
 					continue
 				}
 				matched := matcher == nil || matcher(proxy)
@@ -1444,7 +1580,7 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 				if !g.aliveForMetadata(proxy, metadata) {
 					continue
 				}
-				if pass == 0 && degraded[proxy.Tag()] {
+				if pass == 0 && qualityDegraded(degraded, proxy, metadataNetwork(metadata)) {
 					continue
 				}
 				matched := matcher == nil || matcher(proxy)

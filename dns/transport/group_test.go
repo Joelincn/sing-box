@@ -184,3 +184,81 @@ func TestGroupExcludeThreshold(t *testing.T) {
 		t.Fatalf("expected success from good server, got %v, %v", response, err)
 	}
 }
+
+func TestGroupRoundRobinCancellationWithoutMemberCallback(t *testing.T) {
+	group := newTestGroupWithOptions(t, option.GroupDNSServerOptions{
+		Strategy: "round_robin",
+		Servers:  []string{"silent"},
+	}, map[string]adapter.DNSTransport{
+		"silent": groupTestTransport{exchange: func(context.Context, *mDNS.Msg, func(*mDNS.Msg, error)) {}},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls atomic.Int32
+	done := make(chan error, 1)
+	group.ExchangeAsync(ctx, new(mDNS.Msg), func(_ *mDNS.Msg, err error) {
+		calls.Add(1)
+		done <- err
+	})
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("round_robin did not honor context cancellation")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("callback calls = %d, want 1", calls.Load())
+	}
+}
+
+func TestGroupRoundRobinCanceledErrorDoesNotExcludeMember(t *testing.T) {
+	group := newTestGroupWithOptions(t, option.GroupDNSServerOptions{
+		Strategy:         "round_robin",
+		Servers:          []string{"canceled", "good"},
+		ExcludeThreshold: 1,
+	}, map[string]adapter.DNSTransport{
+		"canceled": groupTestTransport{exchange: func(_ context.Context, _ *mDNS.Msg, callback func(*mDNS.Msg, error)) {
+			callback(nil, context.Canceled)
+		}},
+		"good": groupTestTransport{exchange: func(_ context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
+			callback(new(mDNS.Msg).SetReply(message), nil)
+		}},
+	})
+	ctx := context.Background()
+	if _, err := group.Exchange(ctx, new(mDNS.Msg).SetQuestion("example.", mDNS.TypeA)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first exchange err = %v, want canceled", err)
+	}
+	if _, err := group.Exchange(ctx, new(mDNS.Msg).SetQuestion("example.", mDNS.TypeA)); err != nil {
+		t.Fatalf("second exchange err = %v", err)
+	}
+	// The canceled error must not have excluded the first server, so the third
+	// round-robin request selects it again.
+	if _, err := group.Exchange(ctx, new(mDNS.Msg).SetQuestion("example.", mDNS.TypeA)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("third exchange err = %v, want canceled (server should stay active)", err)
+	}
+}
+
+func TestGroupRoundRobinIsolatesContextAndMessage(t *testing.T) {
+	parent := &adapter.InboundContext{Domain: "original.example"}
+	request := new(mDNS.Msg).SetQuestion("original.example.", mDNS.TypeA)
+	group := newTestGroupWithOptions(t, option.GroupDNSServerOptions{
+		Strategy: "round_robin",
+		Servers:  []string{"member"},
+	}, map[string]adapter.DNSTransport{
+		"member": groupTestTransport{exchange: func(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
+			adapter.ContextFrom(ctx).Domain = "member.example"
+			message.Question[0].Name = "member.example."
+			callback(new(mDNS.Msg).SetReply(message), nil)
+		}},
+	})
+	ctx := adapter.WithContext(context.Background(), parent)
+	response, err := group.Exchange(ctx, request)
+	if err != nil || response == nil {
+		t.Fatalf("exchange = %v, %v", response, err)
+	}
+	if parent.Domain != "original.example" || request.Question[0].Name != "original.example." {
+		t.Fatal("round_robin modified caller context or message")
+	}
+}

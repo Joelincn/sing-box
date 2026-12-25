@@ -63,3 +63,17 @@ func TestManagerListeners(t *testing.T) {
 		t.Fatalf("listener called after remove")
 	}
 }
+
+func TestManagerRingKeepsPreferredSamples(t *testing.T) {
+	manager := NewManager()
+	// A large qualifying sample followed by many sub-threshold samples must
+	// stay in the ring for default group thresholds.
+	manager.Record("node", 2*1024*1024, 2*time.Second)
+	for i := 0; i < maxSamplesPerTag+16; i++ {
+		manager.Record("node", 128*1024, time.Second)
+	}
+	median, count := manager.Stats("node", time.Now(), time.Minute, 512*1024, 2*time.Second)
+	if count != 1 || median <= 0 {
+		t.Fatalf("preferred sample count=%d median=%v, want preserved sample", count, median)
+	}
+}

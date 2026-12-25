@@ -191,7 +191,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
 	if !interrupt.IsResourceDownloadFromContext(ctx) {
-		onClose = registerInterrupt(chain, conn, onClose)
+		onClose = registerInterruptWithMetadata(chain, conn, &metadata, onClose)
 	}
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
@@ -349,13 +349,23 @@ func finalizeResolvedAddresses(metadata *adapter.InboundContext, outbound adapte
 }
 
 func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
+	return registerInterruptWithMetadata(chain, closer, nil, onClose)
+}
+
+func registerInterruptWithMetadata(chain []adapter.Outbound, closer io.Closer, metadata *adapter.InboundContext, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
 	var removers []func()
-	for _, outbound := range chain {
+	for i, outbound := range chain {
 		group, isGroup := outbound.(adapter.OutboundGroup)
-		if !isGroup {
-			continue
+		if isGroup {
+			removers = append(removers, group.AttachConnection(closer))
 		}
-		removers = append(removers, group.AttachConnection(closer))
+		if i+1 < len(chain) {
+			if tracker, isTracker := outbound.(adapter.MemberConnectionTracker); isTracker {
+				if detach := tracker.TrackMemberConnection(chain[i+1], metadata, closer); detach != nil {
+					removers = append(removers, detach)
+				}
+			}
+		}
 	}
 	if len(removers) == 0 {
 		return onClose
@@ -517,7 +527,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	onClose = r.wrapQUICSniffIdleCache(metadata, onClose)
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
 	if !interrupt.IsResourceDownloadFromContext(ctx) {
-		onClose = registerInterrupt(chain, conn, onClose)
+		onClose = registerInterruptWithMetadata(chain, conn, &metadata, onClose)
 	}
 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
 		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)

@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/outboundquality"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -19,11 +20,24 @@ type qualityDialer struct {
 	tag     string
 }
 
+type qualityResolveDialer struct {
+	*qualityDialer
+	resolve ResolveDialer
+}
+
+func (d *qualityResolveDialer) QueryOptions() adapter.DNSQueryOptions {
+	return d.resolve.QueryOptions()
+}
+
 func newQualityDialer(base N.Dialer, manager *outboundquality.Manager, tag string) N.Dialer {
 	if manager == nil || tag == "" {
 		return base
 	}
-	return &qualityDialer{Dialer: base, manager: manager, tag: tag}
+	wrapped := &qualityDialer{Dialer: base, manager: manager, tag: tag}
+	if resolveDialer, loaded := base.(ResolveDialer); loaded {
+		return &qualityResolveDialer{qualityDialer: wrapped, resolve: resolveDialer}
+	}
+	return wrapped
 }
 
 func (d *qualityDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

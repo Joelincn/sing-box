@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -148,6 +149,9 @@ func (t *GroupTransport) recordResult(tag string, err error, response *mDNS.Msg)
 	if !t.healthEnabled() {
 		return
 	}
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	if err == nil && response != nil {
 		return
 	}
@@ -233,7 +237,9 @@ func (t *GroupTransport) exchangeConcurrent(ctx context.Context, transportManage
 				return
 			case r = <-resultCh:
 			}
-			t.recordResult(r.tag, r.err, r.response)
+			if ctx.Err() == nil {
+				t.recordResult(r.tag, r.err, r.response)
+			}
 			if r.err == nil && r.response != nil {
 				t.logger.DebugContext(ctx, "fastest response from ", r.tag)
 				cancel()
@@ -262,7 +268,7 @@ func (t *GroupTransport) exchangeConcurrent(ctx context.Context, transportManage
 // query limits.
 func (t *GroupTransport) exchangeRoundRobin(ctx context.Context, transportManager adapter.DNSTransportManager, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	tags := t.activeTags()
-	index := int(t.rrIndex.Add(1)-1) % len(tags)
+	index := int((t.rrIndex.Add(1) - 1) % uint32(len(tags)))
 	tag := tags[index]
 
 	transport, loaded := transportManager.Transport(tag)
@@ -272,11 +278,32 @@ func (t *GroupTransport) exchangeRoundRobin(ctx context.Context, transportManage
 	}
 
 	// Query only the preferred server, no fallback
-	transport.ExchangeAsync(ctx, message.Copy(), func(response *mDNS.Msg, err error) {
-		t.recordResult(tag, err, response)
-		if err == nil && response != nil {
-			t.logger.DebugContext(ctx, "round-robin success from ", tag)
+	childContext := adapter.OverrideContext(ctx)
+	childMessage := message.Copy()
+	type result struct {
+		response *mDNS.Msg
+		err      error
+	}
+	resultCh := make(chan result, 1)
+	var once sync.Once
+	deliver := func(response *mDNS.Msg, err error) {
+		once.Do(func() {
+			resultCh <- result{response: response, err: err}
+		})
+	}
+	go transport.ExchangeAsync(childContext, childMessage, deliver)
+	go func() {
+		select {
+		case <-ctx.Done():
+			callback(nil, ctx.Err())
+		case res := <-resultCh:
+			if ctx.Err() == nil {
+				t.recordResult(tag, res.err, res.response)
+			}
+			if res.err == nil && res.response != nil {
+				t.logger.DebugContext(ctx, "round-robin success from ", tag)
+			}
+			callback(res.response, res.err)
 		}
-		callback(response, err)
-	})
+	}()
 }

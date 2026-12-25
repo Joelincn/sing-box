@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	sudokut "github.com/sagernet/sing-box/transport/sudoku"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -133,7 +134,12 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		metadata.Network = N.NetworkTCP
 		return h.dialTCP(ctx, destination)
 	case N.NetworkUDP:
-		return nil, E.New("UDP dial is not supported, use listen_packet instead")
+		metadata.Network = N.NetworkUDP
+		packetConn, err := h.dialUoT(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return bufio.NewBindPacketConn(packetConn, destination), nil
 	default:
 		return nil, os.ErrInvalid
 	}
@@ -160,7 +166,7 @@ func (h *Outbound) dialTCP(ctx context.Context, destination M.Socksaddr) (net.Co
 
 	handshakeCfg, tunnelMode := handshakeConfig(cfg)
 	handshake := func(rawConn net.Conn) (net.Conn, error) {
-		return sudokut.ClientHandshakeWithOptions(rawConn, &handshakeCfg, sudokut.ClientHandshakeOptions{HTTPMaskStrategy: h.httpMaskStrategy})
+		return sudokut.ClientHandshakeWithContext(ctx, rawConn, &handshakeCfg, sudokut.ClientHandshakeOptions{HTTPMaskStrategy: h.httpMaskStrategy})
 	}
 
 	c, err := h.openStream(ctx, cfg, tunnelMode, dialFn, handshake)
@@ -228,7 +234,7 @@ func (h *Outbound) dialUoT(ctx context.Context) (net.PacketConn, error) {
 
 	handshakeCfg, tunnelMode := handshakeConfig(cfg)
 	handshake := func(rawConn net.Conn) (net.Conn, error) {
-		return sudokut.ClientHandshakeWithOptions(rawConn, &handshakeCfg, sudokut.ClientHandshakeOptions{HTTPMaskStrategy: h.httpMaskStrategy})
+		return sudokut.ClientHandshakeWithContext(ctx, rawConn, &handshakeCfg, sudokut.ClientHandshakeOptions{HTTPMaskStrategy: h.httpMaskStrategy})
 	}
 
 	c, err := h.openStream(ctx, cfg, tunnelMode, dialFn, handshake)

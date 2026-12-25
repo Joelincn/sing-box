@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -90,29 +91,29 @@ func (q *qualityFilter) Enabled() bool {
 	return q != nil && q.manager != nil
 }
 
-// degradedSet returns leaf tags whose passive median goodput is below the
+// degradedSet returns real leaf tags whose passive median goodput is below the
 // configured thresholds. Nested groups are intentionally skipped here because
-// their own selection already applies leaf quality. The result is cached until
-// a new sample arrives, the member list changes, or the short cache TTL
-// expires so sliding-window expirations are respected on idle groups too.
-func (q *qualityFilter) degradedSet(members []adapter.Outbound) map[string]bool {
+// their own selection already applies leaf quality; selectors are resolved to
+// their currently selected leaf so outer groups count the real leaf samples.
+func (q *qualityFilter) degradedSet(members []adapter.Outbound, network string) map[string]bool {
 	if !q.Enabled() {
 		return nil
 	}
 	now := time.Now()
 	version := q.manager.Version()
-	q.access.Lock()
-	defer q.access.Unlock()
-	if q.cacheValid && q.cacheVersion == version && now.Before(q.cacheExpiresAt) && sameMemberTags(q.cacheTags, members) {
-		return q.cacheDegraded
-	}
-	degraded := q.computeDegradedSet(members)
 	tags := make([]string, len(members))
 	for i, member := range members {
-		if member != nil {
-			tags[i] = member.Tag()
+		if member == nil || !isDirectLeafForHealth(member) {
+			continue
 		}
+		tags[i] = RealTag(member, network)
 	}
+	q.access.Lock()
+	defer q.access.Unlock()
+	if q.cacheValid && q.cacheVersion == version && now.Before(q.cacheExpiresAt) && slices.Equal(q.cacheTags, tags) {
+		return q.cacheDegraded
+	}
+	degraded := q.computeDegradedSet(tags)
 	q.cacheValid = true
 	q.cacheVersion = version
 	q.cacheExpiresAt = now.Add(qualityCacheTTL)
@@ -121,34 +122,18 @@ func (q *qualityFilter) degradedSet(members []adapter.Outbound) map[string]bool 
 	return degraded
 }
 
-func sameMemberTags(cachedTags []string, members []adapter.Outbound) bool {
-	if len(cachedTags) != len(members) {
-		return false
-	}
-	for i, member := range members {
-		if member == nil {
-			if cachedTags[i] != "" {
-				return false
-			}
-		} else if cachedTags[i] != member.Tag() {
-			return false
-		}
-	}
-	return true
-}
-
-func (q *qualityFilter) computeDegradedSet(members []adapter.Outbound) map[string]bool {
+func (q *qualityFilter) computeDegradedSet(tags []string) map[string]bool {
 	now := time.Now()
 	rates := make(map[string]float64)
-	for _, member := range members {
-		if member == nil || !isDirectLeafForHealth(member) {
+	for _, tag := range tags {
+		if tag == "" {
 			continue
 		}
-		median, count := q.manager.Stats(member.Tag(), now, q.window, q.minSampleBytes, q.minSampleDuration)
+		median, count := q.manager.Stats(tag, now, q.window, q.minSampleBytes, q.minSampleDuration)
 		if count < q.minSamples || median <= 0 {
 			continue
 		}
-		rates[member.Tag()] = median
+		rates[tag] = median
 	}
 	if len(rates) == 0 {
 		return nil

@@ -206,10 +206,7 @@ func (k dnsCacheKey) persistentName() string {
 func (c *Client) newCacheKey(transport adapter.DNSTransport, question dns.Question, message *dns.Msg, options adapter.DNSQueryOptions) dnsCacheKey {
 	var clientSubnet netip.Prefix
 	if !options.RemoveClientSubnet {
-		clientSubnet = options.ClientSubnet
-		if !clientSubnet.IsValid() {
-			clientSubnet = c.clientSubnet
-		}
+		clientSubnet = c.resolveClientSubnet(message, options)
 		if !clientSubnet.IsValid() {
 			clientSubnet = clientSubnetFromMessage(message)
 		}
@@ -376,8 +373,11 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 			common.All(message.Extra[0].(*dns.OPT).Option, func(it dns.EDNS0) bool {
 				return it.Option() == dns.EDNS0SUBNET
 			}))
-	if c.autoClientSubnet != nil && c.autoClientSubnet.needsInitialWait(options) {
-		c.autoClientSubnet.waitInitial(ctx)
+	if c.autoClientSubnet != nil && ctx.Value(autoClientSubnetWaitKey{}) == nil && c.autoClientSubnet.needsInitialWait(options) {
+		ctx = c.waitAutoClientSubnet(ctx, options)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, exchangeDone, err
 	}
 	message = c.prepareExchangeMessage(message, options)
 	disableCache := !isSimpleRequest || c.disableCache || options.DisableCache
@@ -649,7 +649,24 @@ func (c *Client) storeCache(key dnsCacheKey, message *dns.Msg, timeToLive uint32
 	}
 }
 
+type autoClientSubnetWaitKey struct{}
+
+func (c *Client) waitAutoClientSubnet(ctx context.Context, options adapter.DNSQueryOptions) context.Context {
+	if c.autoClientSubnet == nil || ctx.Value(autoClientSubnetWaitKey{}) != nil {
+		return ctx
+	}
+	if !c.autoClientSubnet.needsInitialWait(options) {
+		return ctx
+	}
+	c.autoClientSubnet.waitInitial(ctx)
+	return context.WithValue(ctx, autoClientSubnetWaitKey{}, true)
+}
+
 func (c *Client) lookupToExchange(ctx context.Context, transport adapter.DNSTransport, name string, qType uint16, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool) ([]netip.Addr, error) {
+	ctx = c.waitAutoClientSubnet(ctx, options)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	question := dns.Question{
 		Name:   name,
 		Qtype:  qType,
@@ -679,6 +696,9 @@ func (c *Client) lookupToExchange(ctx context.Context, transport adapter.DNSTran
 }
 
 func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool) ([]netip.Addr, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	question := message.Question[0]
 	cacheKey := c.newCacheKey(transport, question, message, options)
 	response, _, isStale := c.loadResponseWithOptions(cacheKey, options)

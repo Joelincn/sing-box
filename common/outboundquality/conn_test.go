@@ -110,16 +110,27 @@ func TestConnPeriodicSampleAndCloseDoesNotDuplicate(t *testing.T) {
 	conn.sampleAccess.Lock()
 	conn.createdAt = now.Add(-20 * time.Second)
 	conn.sampleBaseTime = conn.createdAt
+	conn.lastTickTime = conn.createdAt
 	conn.sampleAccess.Unlock()
-	var count int
-	for i := 0; i < 20; i++ {
-		conn.periodicSample()
-		_, count = manager.Stats("node-a", time.Now(), time.Minute, 64*1024, 100*time.Millisecond)
-		if count > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	// The first active tick after creation can contain leading idle time, so it
+	// must only establish a fresh baseline instead of recording a slow sample.
+	conn.periodicSample()
+	_, count := manager.Stats("node-a", time.Now(), time.Minute, 64*1024, 100*time.Millisecond)
+	if count != 0 {
+		t.Fatalf("first active tick should not record a sample, got %d", count)
 	}
+	// Simulate a continuous active interval following the baseline tick.
+	if _, err = conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	now = time.Now()
+	conn.sampleAccess.Lock()
+	conn.sampleBaseTime = now.Add(-10 * time.Second)
+	conn.lastTickTime = conn.sampleBaseTime
+	conn.sampleAccess.Unlock()
+	conn.periodicSample()
+	_, count = manager.Stats("node-a", time.Now(), time.Minute, 64*1024, 100*time.Millisecond)
 	if count != 1 {
 		t.Fatalf("periodic samples = %d, want 1", count)
 	}
@@ -184,13 +195,15 @@ func TestManagerPeriodicTickerRecordsLongConnection(t *testing.T) {
 	conn.sampleAccess.Lock()
 	conn.createdAt = time.Now().Add(-3 * time.Second)
 	conn.sampleBaseTime = conn.createdAt
+	conn.lastTickTime = conn.createdAt
 	conn.sampleAccess.Unlock()
-	payload := make([]byte, 1024*1024)
-	if _, err = conn.Write(payload); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
+	payload := make([]byte, 256*1024)
+	deadline := time.Now().Add(3 * time.Second)
 	for {
+		if _, err = conn.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
 		_, count := manager.Stats("node-a", time.Now(), time.Minute, 64*1024, 100*time.Millisecond)
 		if count > 0 {
 			break
@@ -198,7 +211,6 @@ func TestManagerPeriodicTickerRecordsLongConnection(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("periodic ticker did not record a long-lived sample")
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 	if err = conn.Close(); err != nil {
 		t.Fatal(err)

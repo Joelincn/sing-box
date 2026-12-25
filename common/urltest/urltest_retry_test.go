@@ -93,3 +93,14 @@ func TestURLTestStopsOnNonRetryableError(t *testing.T) {
 		t.Fatalf("attempts = %d, expected 1", attempts)
 	}
 }
+
+func TestURLTestAlwaysAttachesAttemptToken(t *testing.T) {
+	dialer := &probeDialer{err: errors.New("dial failed")}
+	_, err := URLTest(context.Background(), "http://127.0.0.1:1/", dialer)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if len(dialer.tokens) != 1 {
+		t.Fatalf("expected one probe attempt with token, got %d", len(dialer.tokens))
+	}
+}
