@@ -40,6 +40,7 @@ func TestQualityFilterInterruptDegradedConnectionsDefaultAndDisable(t *testing.T
 	require.NotNil(t, filter)
 	require.True(t, filter.interruptDegradedConnections)
 	require.Equal(t, 30*time.Minute, filter.window)
+	require.Equal(t, 7.0, filter.minGoodputMbps)
 
 	disabled := false
 	filter = newQualityFilter(ctx, &option.GroupQualityOptions{

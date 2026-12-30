@@ -564,4 +564,5 @@ urltest: connect retry failed after 4 attempts: <err>
 - 同一个降级周期只触发一次；节点恢复健康后清除状态，下一次降级会再次触发。全部成员都 degraded、没有健康候选时不主动断线。
 - 只影响被剔除叶子的连接，不影响其他健康叶子的连接；`urltest.interrupt_exist_connections` 原有切换全局断线逻辑保持不变。
 - 测试：`protocol/group` 覆盖默认开启、显式关闭、单叶子中断、重复评估不重复断线、恢复后再次降级、全部降级不断线、启用 `fallback` 的 `urltest`、`loadbalance` 的 `interrupt_exclude` 保护、无新选择时的样本监听触发、`interrupt_exist_connections=false` 与 quality 默认断线共存；`route` 覆盖 TUN flow 成员追踪；普通与 `-race` 相关测试通过。
-- `quality.window` 默认值从 `15m` 调整为 `30m`（更稳定地反映近期吞吐，减少偶发抖动误判）；样本环容量同步从 128 提升到 256，覆盖 10 秒周期采样约 42 分钟，避免长连接在 30m 窗口内被环容量提前截断。`loadbalance` 与 DNS 的 15 分钟 `exclude_threshold` 熔断窗口不变。
+- `quality.window` 默认值从 `15m` 调整为 `30m`（更稳定地反映近期吞吐，减少偶发抖动误判）；样本环容量同步从 128 提升到 256，覆盖 10 秒周期采样约 42 分钟，避免长连接在 30m 窗口内被环容量提前截断。`min_goodput_mbps` 默认值从 `5` 调整为 `7`。`loadbalance` 与 DNS 的 15 分钟 `exclude_threshold` 熔断窗口不变。
+- Windows 发布包修复：`sing-tun` 在 beta.7 改为从 exe 同目录加载 `wintun.dll`，构建流程同步上游 `stage_wintun`，发布 zip 现在包含 `wintun.dll`、`licenses/wintun.txt` 和 `libcronet.dll`，替换核心时需将随包 DLL 一并放到核心同目录。

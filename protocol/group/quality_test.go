@@ -25,7 +25,7 @@ func recordQualityMbps(manager *outboundquality.Manager, tag string, mbps float6
 func newTestQualityFilter(manager *outboundquality.Manager) *qualityFilter {
 	return &qualityFilter{
 		manager:           manager,
-		minGoodputMbps:    5,
+		minGoodputMbps:    7,
 		relativeFloor:     0.35,
 		window:            10 * time.Minute,
 		minSamples:        3,
