@@ -33,6 +33,7 @@ func RegisterURLTest(registry *outbound.Registry) {
 }
 
 var (
+	_ adapter.MemberConnectionTracker = (*URLTest)(nil)
 	_ adapter.PreMatchOutboundGroup   = (*URLTest)(nil)
 	_ adapter.InterfaceUpdateListener = (*URLTest)(nil)
 	_ adapter.Referrer                = (*URLTest)(nil)
@@ -224,6 +225,13 @@ func (s *URLTest) AttachConnection(closer io.Closer) func() {
 	return s.group.interruptGroup.Add(closer, true)
 }
 
+func (s *URLTest) TrackMemberConnection(member adapter.Outbound, metadata *adapter.InboundContext, closer io.Closer) func() {
+	if s.group == nil {
+		return nil
+	}
+	return s.group.trackMemberConnection(member, metadata, closer)
+}
+
 func (s *URLTest) References() ([]string, []string) {
 	group := s.group
 	if group == nil {
@@ -406,6 +414,10 @@ type URLTestGroup struct {
 	quality              *qualityFilter
 	qualityListenerID    uint64
 	qualityNotifyPending atomic.Bool
+	qualityAccess        sync.Mutex
+	qualityInterrupted   map[string]bool
+	connAccess           sync.Mutex
+	trackedConns         map[string]map[io.Closer]struct{}
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, fallback URLTestFallback, interruptExternalConnections bool, quality *qualityFilter) (*URLTestGroup, error) {
@@ -440,6 +452,8 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: interruptExternalConnections,
 		quality:                      quality,
+		qualityInterrupted:           make(map[string]bool),
+		trackedConns:                 make(map[string]map[io.Closer]struct{}),
 	}
 	group.storeOutbounds(outbounds)
 	if quality.Enabled() {
@@ -452,7 +466,117 @@ func (g *URLTestGroup) qualityDegradedSet(outbounds []adapter.Outbound, network 
 	if g.quality == nil || N.NetworkName(network) != N.NetworkTCP {
 		return nil
 	}
-	return g.quality.degradedSet(outbounds, network)
+	degraded := g.quality.degradedSet(outbounds, network)
+	g.reconcileQualityInterrupts(outbounds, network, degraded)
+	return degraded
+}
+
+func (g *URLTestGroup) qualityInterruptEnabled() bool {
+	return g.quality != nil && g.quality.Enabled() && g.quality.interruptDegradedConnections
+}
+
+func (g *URLTestGroup) reconcileQualityInterrupts(outbounds []adapter.Outbound, network string, degraded map[string]bool) {
+	if !g.qualityInterruptEnabled() || g.closed.Load() {
+		return
+	}
+	healthyAvailable := false
+	for _, detour := range outbounds {
+		if detour == nil || !common.Contains(detour.Network(), network) {
+			continue
+		}
+		if !qualityDegraded(degraded, detour, network) {
+			healthyAvailable = true
+			break
+		}
+	}
+	g.qualityAccess.Lock()
+	if g.qualityInterrupted == nil {
+		g.qualityInterrupted = make(map[string]bool)
+	}
+	for tag := range g.qualityInterrupted {
+		if !degraded[tag] {
+			delete(g.qualityInterrupted, tag)
+		}
+	}
+	var interruptTags []string
+	if healthyAvailable {
+		for tag := range degraded {
+			if !g.qualityInterrupted[tag] {
+				g.qualityInterrupted[tag] = true
+				interruptTags = append(interruptTags, tag)
+			}
+		}
+	}
+	g.qualityAccess.Unlock()
+	if len(interruptTags) == 0 {
+		return
+	}
+	go func() {
+		for _, tag := range interruptTags {
+			g.interruptMemberConnections(tag)
+		}
+	}()
+}
+
+func (g *URLTestGroup) trackMemberConnection(member adapter.Outbound, metadata *adapter.InboundContext, closer io.Closer) func() {
+	if !g.qualityInterruptEnabled() || closer == nil {
+		return nil
+	}
+	tag := RealTag(member, metadataNetwork(metadata))
+	if tag == "" {
+		return nil
+	}
+	g.connAccess.Lock()
+	if g.trackedConns == nil {
+		g.trackedConns = make(map[string]map[io.Closer]struct{})
+	}
+	set := g.trackedConns[tag]
+	if set == nil {
+		set = make(map[io.Closer]struct{})
+		g.trackedConns[tag] = set
+	}
+	set[closer] = struct{}{}
+	g.connAccess.Unlock()
+	return func() {
+		g.untrackConn(tag, closer)
+	}
+}
+
+func (g *URLTestGroup) untrackConn(tag string, closer io.Closer) {
+	g.connAccess.Lock()
+	defer g.connAccess.Unlock()
+	set, loaded := g.trackedConns[tag]
+	if !loaded {
+		return
+	}
+	delete(set, closer)
+	if len(set) == 0 {
+		delete(g.trackedConns, tag)
+	}
+}
+
+func (g *URLTestGroup) interruptMemberConnections(tag string) {
+	g.connAccess.Lock()
+	set, loaded := g.trackedConns[tag]
+	if !loaded {
+		g.connAccess.Unlock()
+		return
+	}
+	delete(g.trackedConns, tag)
+	closers := make([]io.Closer, 0, len(set))
+	for closer := range set {
+		closers = append(closers, closer)
+	}
+	g.connAccess.Unlock()
+	if len(closers) == 0 {
+		return
+	}
+	for _, closer := range closers {
+		_ = closer.Close()
+	}
+	if g.logger != nil {
+		g.logger.Warn("urltest interrupt connections of degraded outbound ", tag, ": ", len(closers), " connections")
+	}
 }
 
 func (g *URLTestGroup) onQualitySample(tag string) {

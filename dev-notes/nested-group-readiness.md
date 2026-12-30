@@ -550,3 +550,11 @@ urltest: connect retry failed after 4 attempts: <err>
 - 备份 tag：`mustang-pre-beta7` -> 旧版本 `fa1a99977`
 - 验证：`go build` 全部包（排除既有 boxdd linkname 问题）；`go test ./common/outboundquality/... ./common/dialer/... ./protocol/group/... ./option/... ./protocol/mieru/... ./protocol/sudoku/... ./dns/... ./common/entryfailover/... ./common/connectretry/... ./common/urltest/... ./route/... ./transport/sudoku/... ./experimental/observability/...` 全部通过
 - SFA 壳：`shell_ref=reF1nd-testing`（`1.15.0-beta.7-reF1nd`，Go 1.27.5）
+
+## 二十一、urltest quality 降级连带断线（2026-12-30）
+
+- 新增 `urltest` 的 `quality.interrupt_degraded_connections` 配置，默认 `true`；敏感节点组可设为 `false` 关闭。
+- 仅当叶子节点新进入 `degraded` 且组内仍存在未降级的健康候选（即确实会被剔除）时触发；按真实叶子 tag 中断其现存连接，普通路由连接和 TUN pre-match flow 都通过 `MemberConnectionTracker` 追踪。
+- 同一个降级周期只触发一次；节点恢复健康后清除状态，下一次降级会再次触发。全部成员都 degraded、只能放宽兜底时不主动断线，避免重连回同一个瓶颈节点。
+- 只影响被剔除叶子的连接，不影响其他健康叶子的连接；`urltest.interrupt_exist_connections` 原有切换全局断线逻辑及 `loadbalance` 的 `exclude_threshold` / `interrupt_exist_connections` / `interrupt_exclude` 语义保持不变。
+- 测试：`protocol/group` 覆盖默认开启、显式关闭、单叶子中断、重复评估不重复断线、恢复后再次降级、全部降级不断线；`route` 覆盖 TUN flow 成员追踪；普通与 `-race` 相关测试通过。

@@ -1306,7 +1306,7 @@ func (r *Router) preMatchFlowWithRecords(ctx context.Context, metadata *adapter.
 		r.logger.InfoContext(ctx, "pre-match: forward ", metadataCopy.Network, " connection from ", metadataCopy.Source, " to ", metadataCopy.Destination, " via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
 		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+4)
 		flowTrackers = append(flowTrackers, adapter.NewFlowLogger(ctx, r.logger))
-		flowInterrupter := newFlowInterrupter(chain)
+		flowInterrupter := newFlowInterrupter(chain, &metadataCopy)
 		if flowInterrupter != nil {
 			flowTrackers = append(flowTrackers, flowInterrupter)
 		}

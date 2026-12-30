@@ -49,13 +49,17 @@ type LoadBalanceOutboundOptions struct {
 // Samples come from real traffic on leaf outbounds (kernel TCP_INFO read at
 // connection close); no active probes or extra traffic are generated.
 type GroupQualityOptions struct {
-	Enabled           bool               `json:"enabled,omitempty"`
-	MinGoodputMbps    *float64           `json:"min_goodput_mbps,omitempty"`
-	RelativeFloor     *float64           `json:"relative_floor,omitempty"`
-	Window            badoption.Duration `json:"window,omitempty"`
-	MinSamples        int                `json:"min_samples,omitempty"`
-	MinSampleBytes    uint64             `json:"min_sample_bytes,omitempty"`
-	MinSampleDuration badoption.Duration `json:"min_sample_duration,omitempty"`
+	Enabled bool `json:"enabled,omitempty"`
+	// InterruptDegradedConnections interrupts live connections of a URLTest
+	// leaf when it newly becomes quality-degraded while a healthy alternative
+	// exists. Defaults to true; set false for sensitive groups.
+	InterruptDegradedConnections *bool              `json:"interrupt_degraded_connections,omitempty"`
+	MinGoodputMbps               *float64           `json:"min_goodput_mbps,omitempty"`
+	RelativeFloor                *float64           `json:"relative_floor,omitempty"`
+	Window                       badoption.Duration `json:"window,omitempty"`
+	MinSamples                   int                `json:"min_samples,omitempty"`
+	MinSampleBytes               uint64             `json:"min_sample_bytes,omitempty"`
+	MinSampleDuration            badoption.Duration `json:"min_sample_duration,omitempty"`
 }
 
 type InterruptExcludeOptions struct {

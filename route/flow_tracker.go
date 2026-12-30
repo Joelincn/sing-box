@@ -75,14 +75,21 @@ type flowAttacher interface {
 	AttachFlow(closer io.Closer) func()
 }
 
+type flowMemberTracker struct {
+	tracker adapter.MemberConnectionTracker
+	member  adapter.Outbound
+}
+
 type flowInterrupter struct {
 	groups    []adapter.OutboundGroup
 	attachers []flowAttacher
+	members   []flowMemberTracker
+	metadata  *adapter.InboundContext
 	removers  []func()
 	closed    bool
 }
 
-func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
+func newFlowInterrupter(chain []adapter.Outbound, metadata *adapter.InboundContext) *flowInterrupter {
 	groups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.OutboundGroup, bool) {
 		group, isGroup := it.(adapter.OutboundGroup)
 		return group, isGroup
@@ -91,10 +98,27 @@ func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
 		attacher, isAttacher := it.(flowAttacher)
 		return attacher, isAttacher
 	})
-	if len(groups) == 0 && len(attachers) == 0 {
+	var members []flowMemberTracker
+	for i, outbound := range chain {
+		if i+1 >= len(chain) {
+			break
+		}
+		if tracker, isTracker := outbound.(adapter.MemberConnectionTracker); isTracker {
+			members = append(members, flowMemberTracker{
+				tracker: tracker,
+				member:  chain[i+1],
+			})
+		}
+	}
+	if len(groups) == 0 && len(attachers) == 0 && len(members) == 0 {
 		return nil
 	}
-	return &flowInterrupter{groups: groups, attachers: attachers}
+	return &flowInterrupter{
+		groups:    groups,
+		attachers: attachers,
+		members:   members,
+		metadata:  metadata,
+	}
 }
 
 type flowCloser struct {
@@ -116,6 +140,11 @@ func (t *flowInterrupter) AttachFlow(handle tun.FlowHandle) {
 	}
 	for _, attacher := range t.attachers {
 		if remove := attacher.AttachFlow(closer); remove != nil {
+			t.removers = append(t.removers, remove)
+		}
+	}
+	for _, member := range t.members {
+		if remove := member.tracker.TrackMemberConnection(member.member, t.metadata, closer); remove != nil {
 			t.removers = append(t.removers, remove)
 		}
 	}

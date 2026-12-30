@@ -30,13 +30,14 @@ const (
 // samples and falls below an absolute floor or the group-relative floor; nodes
 // without samples are unknown and never degraded.
 type qualityFilter struct {
-	manager           *outboundquality.Manager
-	minGoodputMbps    float64
-	relativeFloor     float64
-	window            time.Duration
-	minSamples        int
-	minSampleBytes    uint64
-	minSampleDuration time.Duration
+	manager                      *outboundquality.Manager
+	interruptDegradedConnections bool
+	minGoodputMbps               float64
+	relativeFloor                float64
+	window                       time.Duration
+	minSamples                   int
+	minSampleBytes               uint64
+	minSampleDuration            time.Duration
 
 	access         sync.Mutex
 	cacheValid     bool
@@ -55,13 +56,17 @@ func newQualityFilter(ctx context.Context, options *option.GroupQualityOptions) 
 		return nil
 	}
 	filter := &qualityFilter{
-		manager:           manager,
-		minGoodputMbps:    defaultQualityMinGoodputMbps,
-		relativeFloor:     defaultQualityRelativeFloor,
-		window:            defaultQualityWindow,
-		minSamples:        defaultQualityMinSamples,
-		minSampleBytes:    defaultQualityMinSampleBytes,
-		minSampleDuration: defaultQualityMinSampleDuration,
+		manager:                      manager,
+		interruptDegradedConnections: true,
+		minGoodputMbps:               defaultQualityMinGoodputMbps,
+		relativeFloor:                defaultQualityRelativeFloor,
+		window:                       defaultQualityWindow,
+		minSamples:                   defaultQualityMinSamples,
+		minSampleBytes:               defaultQualityMinSampleBytes,
+		minSampleDuration:            defaultQualityMinSampleDuration,
+	}
+	if options.InterruptDegradedConnections != nil {
+		filter.interruptDegradedConnections = *options.InterruptDegradedConnections
 	}
 	if options.MinGoodputMbps != nil {
 		filter.minGoodputMbps = *options.MinGoodputMbps
