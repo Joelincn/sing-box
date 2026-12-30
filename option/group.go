@@ -50,9 +50,10 @@ type LoadBalanceOutboundOptions struct {
 // connection close); no active probes or extra traffic are generated.
 type GroupQualityOptions struct {
 	Enabled bool `json:"enabled,omitempty"`
-	// InterruptDegradedConnections interrupts live connections of a URLTest
-	// leaf when it newly becomes quality-degraded while a healthy alternative
-	// exists. Defaults to true; set false for sensitive groups.
+	// InterruptDegradedConnections interrupts live connections of a leaf when
+	// it newly becomes quality-degraded while a healthy alternative exists.
+	// Applies to loadbalance and urltest groups. Defaults to true; set false
+	// for sensitive groups.
 	InterruptDegradedConnections *bool              `json:"interrupt_degraded_connections,omitempty"`
 	MinGoodputMbps               *float64           `json:"min_goodput_mbps,omitempty"`
 	RelativeFloor                *float64           `json:"relative_floor,omitempty"`

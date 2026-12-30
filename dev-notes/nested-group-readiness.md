@@ -551,11 +551,17 @@ urltest: connect retry failed after 4 attempts: <err>
 - 验证：`go build` 全部包（排除既有 boxdd linkname 问题）；`go test ./common/outboundquality/... ./common/dialer/... ./protocol/group/... ./option/... ./protocol/mieru/... ./protocol/sudoku/... ./dns/... ./common/entryfailover/... ./common/connectretry/... ./common/urltest/... ./route/... ./transport/sudoku/... ./experimental/observability/...` 全部通过
 - SFA 壳：`shell_ref=reF1nd-testing`（`1.15.0-beta.7-reF1nd`，Go 1.27.5）
 
-## 二十一、urltest quality 降级连带断线（2026-12-30）
+## 二十一、loadbalance / urltest quality 降级连带断线（2026-12-30）
 
-- 新增 `urltest` 的 `quality.interrupt_degraded_connections` 配置，默认 `true`；敏感节点组可设为 `false` 关闭。
-- 仅当叶子节点新进入 `degraded` 且组内仍存在未降级的健康候选（即确实会被剔除）时触发；按真实叶子 tag 中断其现存连接，普通路由连接和 TUN pre-match flow 都通过 `MemberConnectionTracker` 追踪。
-- 同一个降级周期只触发一次；节点恢复健康后清除状态，下一次降级会再次触发。全部成员都 degraded、只能放宽兜底时不主动断线，避免重连回同一个瓶颈节点。
-- 只影响被剔除叶子的连接，不影响其他健康叶子的连接；`urltest.interrupt_exist_connections` 原有切换全局断线逻辑及 `loadbalance` 的 `exclude_threshold` / `interrupt_exist_connections` / `interrupt_exclude` 语义保持不变。
-- 测试：`protocol/group` 覆盖默认开启、显式关闭、单叶子中断、重复评估不重复断线、恢复后再次降级、全部降级不断线、启用 `fallback` 的 `urltest`；`route` 覆盖 TUN flow 成员追踪；普通与 `-race` 相关测试通过。
+- 新增 `loadbalance` 与 `urltest` 共用的 `quality.interrupt_degraded_connections` 配置，默认 `true`；敏感节点组可设为 `false` 关闭。
+- 仅当叶子节点新进入 `degraded` 且组内仍存在可用且未降级的健康候选（即确实会被剔除）时触发；按真实叶子 tag 中断其现存连接，普通路由连接和 TUN pre-match flow 都通过 `MemberConnectionTracker` 追踪。
+- `loadbalance` 侧兼容策略：
+  - 连接追踪启用条件由 `exclude_threshold > 0 && interrupt_exist_connections` 扩展为 `健康排除断线 || quality 降级断线`，保留原有健康排除逻辑不变。
+  - `exclude_threshold` 失败熔断与 `recordFailure` 仍只按 `interrupt_exist_connections` 决定是否断线；`quality` 断线独立由 `interrupt_degraded_connections` 控制，默认开启。
+  - `interrupt_exclude` 在任一断线策略启用时初始化（不再依赖 `exclude_threshold` / `interrupt_exist_connections`），其全部规则（domain_suffix / package_name / process_name / process_path / port / rule_set）同时保护健康排除断线与 quality 降级断线；命中规则的连接不会被任何一方断开。
+  - 两类断线共用按真实叶子 tag 的 `trackedConns` 和 `connAccess`；同一连接只会被关闭一次，保护连接会被跳过。若两者先后触发，后触发的路径发现已清理则不重复操作。
+  - `LoadBalanceGroup` 增加 quality 样本监听（1 秒防抖）以便无新连接时也能触发评估，并在 `Close` 时移除监听；`healthyAvailable` 使用 `aliveForMetadata` 校验（含历史与健康排除状态），避免没有可用健康候选时误断线。
+- 同一个降级周期只触发一次；节点恢复健康后清除状态，下一次降级会再次触发。全部成员都 degraded、没有健康候选时不主动断线。
+- 只影响被剔除叶子的连接，不影响其他健康叶子的连接；`urltest.interrupt_exist_connections` 原有切换全局断线逻辑保持不变。
+- 测试：`protocol/group` 覆盖默认开启、显式关闭、单叶子中断、重复评估不重复断线、恢复后再次降级、全部降级不断线、启用 `fallback` 的 `urltest`、`loadbalance` 的 `interrupt_exclude` 保护、无新选择时的样本监听触发、`interrupt_exist_connections=false` 与 quality 默认断线共存；`route` 覆盖 TUN flow 成员追踪；普通与 `-race` 相关测试通过。
 - `quality.window` 默认值从 `15m` 调整为 `30m`（更稳定地反映近期吞吐，减少偶发抖动误判）；样本环容量同步从 128 提升到 256，覆盖 10 秒周期采样约 42 分钟，避免长连接在 30m 窗口内被环容量提前截断。`loadbalance` 与 DNS 的 15 分钟 `exclude_threshold` 熔断窗口不变。

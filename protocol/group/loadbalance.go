@@ -127,15 +127,18 @@ func NewLoadBalance(ctx context.Context, router adapter.Router, logger log.Conte
 		include:         (*regexp.Regexp)(options.Include),
 		useAllProviders: options.UseAllProviders,
 	}
-	if len(options.InterruptExclude) > 0 && (options.ExcludeThreshold <= 0 || !options.InterruptExistConnections) {
-		logger.WarnContext(ctx, "interrupt_exclude is set but interrupt_exist_connections is disabled, ignored")
-	}
-	if options.ExcludeThreshold > 0 && options.InterruptExistConnections && len(options.InterruptExclude) > 0 {
-		excluder, err := newInterruptExcluder(router, options.InterruptExclude)
-		if err != nil {
-			return nil, err
+	qualityInterrupt := outbound.quality != nil && outbound.quality.Enabled() && outbound.quality.interruptDegradedConnections
+	healthInterrupt := options.ExcludeThreshold > 0 && options.InterruptExistConnections
+	if len(options.InterruptExclude) > 0 {
+		if !healthInterrupt && !qualityInterrupt {
+			logger.WarnContext(ctx, "interrupt_exclude is set but no connection interrupt policy is enabled, ignored")
+		} else {
+			excluder, err := newInterruptExcluder(router, options.InterruptExclude)
+			if err != nil {
+				return nil, err
+			}
+			outbound.interruptExcluder = excluder
 		}
-		outbound.interruptExcluder = excluder
 	}
 	return outbound, nil
 }
@@ -539,11 +542,15 @@ type LoadBalanceGroup struct {
 	notifyTokens map[adapter.ConnectAttemptToken]struct{}
 	windowStart  time.Time
 
-	interruptExistConns bool
-	interruptExcluder   *interruptExcluder
-	connAccess          sync.Mutex
-	trackedConns        map[string]map[io.Closer]struct{}
-	quality             *qualityFilter
+	interruptExistConns  bool
+	interruptExcluder    *interruptExcluder
+	connAccess           sync.Mutex
+	trackedConns         map[string]map[io.Closer]struct{}
+	quality              *qualityFilter
+	qualityListenerID    uint64
+	qualityNotifyPending atomic.Bool
+	qualityAccess        sync.Mutex
+	qualityInterrupted   map[string]bool
 }
 
 func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, idleTimeout time.Duration, ttl time.Duration, strategy string, excludeThreshold int, interruptExistConns bool, interruptExcluder *interruptExcluder, quality *qualityFilter) (*LoadBalanceGroup, error) {
@@ -590,8 +597,12 @@ func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundMa
 		interruptExcluder:   interruptExcluder,
 		trackedConns:        make(map[string]map[io.Closer]struct{}),
 		quality:             quality,
+		qualityInterrupted:  make(map[string]bool),
 	}
 	loadBalanceGroup.storeOutbounds(outbounds)
+	if loadBalanceGroup.qualityInterruptEnabled() {
+		loadBalanceGroup.qualityListenerID = quality.addListener(loadBalanceGroup.onQualitySample)
+	}
 	switch strategy {
 	case StrategyRoundRobin:
 		loadBalanceGroup.strategyFn = strategyRoundRobin(loadBalanceGroup, link)
@@ -635,6 +646,10 @@ func (g *LoadBalanceGroup) Close() error {
 	}
 	g.closed = true
 	g.started.Store(false)
+	if g.qualityListenerID != 0 {
+		g.quality.removeListener(g.qualityListenerID)
+		g.qualityListenerID = 0
+	}
 	if g.ticker != nil {
 		g.ticker.Stop()
 		g.ticker = nil
@@ -836,8 +851,16 @@ func (g *LoadBalanceGroup) healthEnabled() bool {
 	return g.excludeThreshold > 0
 }
 
-func (g *LoadBalanceGroup) trackingEnabled() bool {
+func (g *LoadBalanceGroup) healthInterruptEnabled() bool {
 	return g.excludeThreshold > 0 && g.interruptExistConns
+}
+
+func (g *LoadBalanceGroup) qualityInterruptEnabled() bool {
+	return g.quality != nil && g.quality.Enabled() && g.quality.interruptDegradedConnections
+}
+
+func (g *LoadBalanceGroup) trackingEnabled() bool {
+	return g.healthInterruptEnabled() || g.qualityInterruptEnabled()
 }
 
 func isDirectLeafForHealth(outbound adapter.Outbound) bool {
@@ -982,6 +1005,14 @@ func (g *LoadBalanceGroup) untrackConn(tag string, conn io.Closer) {
 }
 
 func (g *LoadBalanceGroup) interruptMember(tag string) {
+	g.interruptMemberWithReason(tag, "excluded outbound")
+}
+
+func (g *LoadBalanceGroup) interruptQualityMember(tag string) {
+	g.interruptMemberWithReason(tag, "quality-degraded outbound")
+}
+
+func (g *LoadBalanceGroup) interruptMemberWithReason(tag string, reason string) {
 	g.connAccess.Lock()
 	set, ok := g.trackedConns[tag]
 	if ok {
@@ -999,11 +1030,11 @@ func (g *LoadBalanceGroup) interruptMember(tag string) {
 		}
 		_ = conn.Close()
 	}
-	if len(set) > skipped {
-		g.logger.Warn("load-balance interrupt connections of excluded outbound ", tag, ": ", len(set)-skipped, " connections")
+	if len(set) > skipped && g.logger != nil {
+		g.logger.Warn("load-balance interrupt connections of ", reason, " ", tag, ": ", len(set)-skipped, " connections")
 	}
-	if skipped > 0 {
-		g.logger.Debug("load-balance interrupt exclude protected connections of excluded outbound ", tag, ": ", skipped, " connections")
+	if skipped > 0 && g.logger != nil {
+		g.logger.Debug("load-balance interrupt exclude protected connections of ", reason, " ", tag, ": ", skipped, " connections")
 	}
 }
 
@@ -1167,7 +1198,85 @@ func (g *LoadBalanceGroup) qualityDegradedSet(outbounds []adapter.Outbound, meta
 	if g.quality == nil || metadataNetwork(metadata) != N.NetworkTCP {
 		return nil
 	}
-	return g.quality.degradedSet(outbounds, metadataNetwork(metadata))
+	network := metadataNetwork(metadata)
+	degraded := g.quality.degradedSet(outbounds, network)
+	g.reconcileQualityInterrupts(outbounds, metadata, network, degraded)
+	return degraded
+}
+
+func (g *LoadBalanceGroup) onQualitySample(tag string) {
+	if !g.qualityInterruptEnabled() || !g.isQualityMember(tag) {
+		return
+	}
+	if !g.qualityNotifyPending.CompareAndSwap(false, true) {
+		return
+	}
+	time.AfterFunc(time.Second, func() {
+		g.qualityNotifyPending.Store(false)
+		g.access.Lock()
+		closed := g.closed
+		g.access.Unlock()
+		if closed {
+			return
+		}
+		metadata := &adapter.InboundContext{Network: N.NetworkTCP}
+		_ = g.qualityDegradedSet(g.loadOutbounds(), metadata)
+	})
+}
+
+func (g *LoadBalanceGroup) isQualityMember(tag string) bool {
+	for _, outbound := range g.loadOutbounds() {
+		if outbound == nil || !isDirectLeafForHealth(outbound) {
+			continue
+		}
+		if RealTag(outbound, N.NetworkTCP) == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *LoadBalanceGroup) reconcileQualityInterrupts(outbounds []adapter.Outbound, metadata *adapter.InboundContext, network string, degraded map[string]bool) {
+	if !g.qualityInterruptEnabled() {
+		return
+	}
+	healthyAvailable := false
+	for _, detour := range outbounds {
+		if detour == nil || qualityDegraded(degraded, detour, network) {
+			continue
+		}
+		if g.aliveForMetadata(detour, metadata) {
+			healthyAvailable = true
+			break
+		}
+	}
+	g.qualityAccess.Lock()
+	if g.qualityInterrupted == nil {
+		g.qualityInterrupted = make(map[string]bool)
+	}
+	for tag := range g.qualityInterrupted {
+		if !degraded[tag] {
+			delete(g.qualityInterrupted, tag)
+		}
+	}
+	var interruptTags []string
+	if healthyAvailable {
+		for tag := range degraded {
+			if !g.qualityInterrupted[tag] {
+				g.qualityInterrupted[tag] = true
+				interruptTags = append(interruptTags, tag)
+			}
+		}
+	}
+	g.qualityAccess.Unlock()
+	if len(interruptTags) == 0 {
+		return
+	}
+	go func() {
+		for _, tag := range interruptTags {
+			g.interruptQualityMember(tag)
+		}
+	}()
 }
 
 func (g *LoadBalanceGroup) nextFallback(outbounds []adapter.Outbound, metadata *adapter.InboundContext, touch bool, matcher outboundMatcher) adapter.Outbound {
