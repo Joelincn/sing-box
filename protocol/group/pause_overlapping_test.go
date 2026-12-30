@@ -35,7 +35,7 @@ func TestURLTestAndLoadBalanceStayPausedAcrossOverlappingPauseWake(t *testing.T)
 		manager := &loadBalanceURLTestOutboundManager{outbounds: map[string]adapter.Outbound{
 			leaf.tag: leaf,
 		}}
-		group, err := NewURLTestGroup(ctx, manager, log.NewNOPFactory().Logger(), []adapter.Outbound{leaf}, server.URL, interval, 50, time.Second, URLTestFallback{}, false)
+		group, err := NewURLTestGroup(ctx, manager, log.NewNOPFactory().Logger(), []adapter.Outbound{leaf}, server.URL, interval, 50, time.Second, URLTestFallback{}, false, nil)
 		require.NoError(t, err)
 		defer func() { require.NoError(t, group.Close()) }()
 
@@ -75,7 +75,7 @@ func TestURLTestAndLoadBalanceStayPausedAcrossOverlappingPauseWake(t *testing.T)
 		manager := &loadBalanceURLTestOutboundManager{outbounds: map[string]adapter.Outbound{
 			leaf.tag: leaf,
 		}}
-		group, err := NewLoadBalanceGroup(ctx, manager, log.NewNOPFactory().Logger(), []adapter.Outbound{leaf}, server.URL, interval, time.Second, 0, StrategyRoundRobin)
+		group, err := NewLoadBalanceGroup(ctx, manager, log.NewNOPFactory().Logger(), []adapter.Outbound{leaf}, server.URL, interval, time.Second, 0, StrategyRoundRobin, 0, false, nil, nil)
 		require.NoError(t, err)
 		defer func() { require.NoError(t, group.Close()) }()
 
