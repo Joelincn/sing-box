@@ -38,7 +38,7 @@ func (e *Endpoint) newEnvironment() (netbird.Environment, error) {
 	controlService := e.newService(&dialer.LoggingDialer{Dialer: e.wrapUnderlayDialer(e.controlDialer), Logger: e.logger}, controlQueryOptions, e.controlDetour)
 	var relayService netbird.Service
 	if e.relayDialer == nil {
-		relayDialer := dialer.NewResolveDialer(e.ctx, hostDialer, true, "", controlQueryOptions, 0)
+		relayDialer := dialer.NewResolveDialer(e.ctx, hostDialer, true, "", controlQueryOptions, 0, false)
 		relayService = e.newService(e.wrapUnderlayDialer(relayDialer), controlQueryOptions, "")
 	} else {
 		relayOptions := *e.relayDialer
