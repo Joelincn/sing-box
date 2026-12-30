@@ -536,3 +536,17 @@ urltest: connect retry failed after 4 attempts: <err>
 - 备份 tag：`mustang-pre-beta6` -> 旧版本 `bc592e545`
 - 验证：`go build ./...`（除既有 boxdd linkname 问题）、`go test ./common/outboundquality/... ./common/dialer/... ./protocol/group/... ./option/... ./protocol/mieru/... ./protocol/sudoku/... ./dns/... ./common/entryfailover/... ./common/connectretry/... ./common/urltest/... ./route/... ./experimental/observability/...` 全部通过；`common/netns` 因当前容器无 namespace 权限失败（环境限制）
 - SFA 壳：`shell_ref=reF1nd-testing`（Go 1.27.5）
+
+## 二十、beta.7 基线升级（2026-12-30）
+
+- 新基线：`v1.15.0-beta.7-reF1nd` = `846ffdc18`（上游 `reF1nd-testing` 强推后）
+- 旧基线：`v1.15.0-beta.6-reF1nd` = `347b973c8`
+- 同步方式：`git rebase --onto v1.15.0-beta.7-reF1nd v1.15.0-beta.6-reF1nd sync-beta7`
+- 重放 **42 个定制提交**；冲突 2 处：
+  - `dns/transport/group.go`：上游 beta7 新增 `dns/transport/group.go`（并发组查询、`DNSTransportWithEnvironment` 与 `Environment()` 缓存隔离），与 Mustang 的 `round_robin` / `exclude_threshold` 形成 add/add 冲突；合并保留上游 `Environment()` 和接口断言，同时保留 Mustang 策略、15 分钟熔断剔除、context/message 隔离与取消处理
+  - `dns/transport/group_test.go`：合并保留上游 `TestGroupTransportEnvironmentAndCacheIsolation` 与 Mustang 的 round_robin/熔断/取消测试
+  - 上游新增的 `protocol/group/loadbalance_urltest_test.go`、`protocol/group/pause_overlapping_test.go` 使用旧构造函数签名，补充适配 Mustang 新增的 `excludeThreshold` / `interruptExcluder` / `quality` 参数
+- 上游同步更新 `sing` / `quic-go` / `sing-quic` / `sing-tun` / `sing-wireguard` / `sing-ffi` 等依赖
+- 备份 tag：`mustang-pre-beta7` -> 旧版本 `fa1a99977`
+- 验证：`go build` 全部包（排除既有 boxdd linkname 问题）；`go test ./common/outboundquality/... ./common/dialer/... ./protocol/group/... ./option/... ./protocol/mieru/... ./protocol/sudoku/... ./dns/... ./common/entryfailover/... ./common/connectretry/... ./common/urltest/... ./route/... ./transport/sudoku/... ./experimental/observability/...` 全部通过
+- SFA 壳：`shell_ref=reF1nd-testing`（`1.15.0-beta.7-reF1nd`，Go 1.27.5）
