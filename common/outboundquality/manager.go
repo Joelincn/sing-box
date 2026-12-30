@@ -9,8 +9,8 @@ import (
 
 const (
 	// maxSamplesPerTag bounds the per-outbound sample ring. With the default
-	// 15m window, 128 samples also cover periodic 10s samples for >20m.
-	maxSamplesPerTag = 128
+	// 30m window, 256 samples cover periodic 10s samples for ~42m.
+	maxSamplesPerTag = 256
 	// preferredSampleBytes and preferredSampleDuration match the default group
 	// thresholds. Sub-threshold samples stay eligible for custom lower
 	// thresholds but never evict samples that meet the default thresholds.

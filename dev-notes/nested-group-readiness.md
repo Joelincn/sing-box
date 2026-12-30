@@ -557,4 +557,5 @@ urltest: connect retry failed after 4 attempts: <err>
 - 仅当叶子节点新进入 `degraded` 且组内仍存在未降级的健康候选（即确实会被剔除）时触发；按真实叶子 tag 中断其现存连接，普通路由连接和 TUN pre-match flow 都通过 `MemberConnectionTracker` 追踪。
 - 同一个降级周期只触发一次；节点恢复健康后清除状态，下一次降级会再次触发。全部成员都 degraded、只能放宽兜底时不主动断线，避免重连回同一个瓶颈节点。
 - 只影响被剔除叶子的连接，不影响其他健康叶子的连接；`urltest.interrupt_exist_connections` 原有切换全局断线逻辑及 `loadbalance` 的 `exclude_threshold` / `interrupt_exist_connections` / `interrupt_exclude` 语义保持不变。
-- 测试：`protocol/group` 覆盖默认开启、显式关闭、单叶子中断、重复评估不重复断线、恢复后再次降级、全部降级不断线；`route` 覆盖 TUN flow 成员追踪；普通与 `-race` 相关测试通过。
+- 测试：`protocol/group` 覆盖默认开启、显式关闭、单叶子中断、重复评估不重复断线、恢复后再次降级、全部降级不断线、启用 `fallback` 的 `urltest`；`route` 覆盖 TUN flow 成员追踪；普通与 `-race` 相关测试通过。
+- `quality.window` 默认值从 `15m` 调整为 `30m`（更稳定地反映近期吞吐，减少偶发抖动误判）；样本环容量同步从 128 提升到 256，覆盖 10 秒周期采样约 42 分钟，避免长连接在 30m 窗口内被环容量提前截断。`loadbalance` 与 DNS 的 15 分钟 `exclude_threshold` 熔断窗口不变。

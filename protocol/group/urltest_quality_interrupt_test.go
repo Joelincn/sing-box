@@ -39,6 +39,7 @@ func TestQualityFilterInterruptDegradedConnectionsDefaultAndDisable(t *testing.T
 	filter := newQualityFilter(ctx, &option.GroupQualityOptions{Enabled: true})
 	require.NotNil(t, filter)
 	require.True(t, filter.interruptDegradedConnections)
+	require.Equal(t, 30*time.Minute, filter.window)
 
 	disabled := false
 	filter = newQualityFilter(ctx, &option.GroupQualityOptions{
@@ -102,6 +103,28 @@ func TestURLTestQualityInterruptsNewlyDegradedMemberConnections(t *testing.T) {
 	t.Cleanup(detachThird)
 	group.reconcileQualityInterrupts(group.loadOutbounds(), N.NetworkTCP, map[string]bool{"slow": true})
 	require.Eventually(t, slowConnThird.closed.Load, time.Second, 10*time.Millisecond)
+}
+
+func TestURLTestFallbackQualityInterruptsDegradedMemberConnections(t *testing.T) {
+	manager := outboundquality.NewManager()
+	slow := &preMatchTestOutbound{tag: "slow"}
+	fast := &preMatchTestOutbound{tag: "fast"}
+	group := newQualityInterruptTestGroup(manager, []adapter.Outbound{slow, fast})
+	group.fallback = URLTestFallback{enabled: true, maxDelay: 500}
+	group.quality.interruptDegradedConnections = true
+
+	slowConn := &testCountingCloser{}
+	detach := group.trackMemberConnection(slow, &adapter.InboundContext{Network: N.NetworkTCP}, slowConn)
+	require.NotNil(t, detach)
+	t.Cleanup(detach)
+
+	recordQualityMbps(manager, "slow", 1, 3)
+	recordQualityMbps(manager, "fast", 20, 3)
+
+	selected, ok := group.Select(N.NetworkTCP)
+	require.True(t, ok)
+	require.Same(t, fast, selected)
+	require.Eventually(t, slowConn.closed.Load, time.Second, 10*time.Millisecond)
 }
 
 func TestURLTestQualityInterruptDisabled(t *testing.T) {
